@@ -4,12 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const KEYRING_SERVICE: &str = "tim-mcp-bridge";
-const ALLOWED_SECRET_NAMES: [&str; 5] = [
+const ALLOWED_SECRET_NAMES: [&str; 6] = [
     "gemini_api_key",
     "temu_borg_api_key",
     "email_imap_password",
     "email_gmail_oauth_token",
     "peer_sync_token",
+    "peer_sync_passphrase",
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -310,6 +311,10 @@ mod tests {
         assert_eq!(
             validate_secret_name("peer_sync_token").as_deref(),
             Ok("peer_sync_token")
+        );
+        assert_eq!(
+            validate_secret_name("peer_sync_passphrase").as_deref(),
+            Ok("peer_sync_passphrase")
         );
         assert_eq!(
             validate_secret_name("mcp_token_filesystem").as_deref(),

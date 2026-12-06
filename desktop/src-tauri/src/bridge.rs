@@ -265,6 +265,21 @@ impl BridgeManager {
         .stderr(Stdio::inherit())
         .kill_on_drop(true);
 
+        // If the desktop process is signalled, the kernel must signal this sidecar.
+        // Destructors and RunEvent::Exit do not run on an unhandled SIGTERM/SIGKILL.
+        #[cfg(unix)]
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() == 1 {
+                    libc::_exit(1);
+                }
+                Ok(())
+            });
+        }
+
         for (k, v) in extra_env {
             cmd.env(k, v);
         }

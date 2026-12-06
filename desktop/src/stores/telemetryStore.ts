@@ -67,6 +67,16 @@ function updateState(patch: Partial<TelemetryState>): void {
   emit();
 }
 
+function stable<T>(previous: T, next: T): T {
+  if (Object.is(previous, next)) return previous;
+  try {
+    if (JSON.stringify(previous) === JSON.stringify(next)) return previous;
+  } catch {
+    return next;
+  }
+  return next;
+}
+
 export const telemetryStore = {
   subscribe(listener: () => void): () => void {
     listeners.add(listener);
@@ -110,13 +120,28 @@ export const telemetryStore = {
         state.lifecycle.state === "connected"
           ? state.lifecycle
           : { state: "connected", detail: null, restarts: 0 };
+      const nextStatus = stable(state.status, st);
+      const nextSafety = stable(state.safety, sf);
+      const nextLifecycleStable = stable(state.lifecycle, nextLifecycle);
+      const nextBorg = stable(state.temuBorgAdapter, derived.temuBorgAdapter);
+      const unchanged =
+        nextStatus === state.status &&
+        nextSafety === state.safety &&
+        nextLifecycleStable === state.lifecycle &&
+        nextBorg === state.temuBorgAdapter &&
+        derived.pendingTotal === state.pendingTotal &&
+        state.errorBanner === null;
+      if (unchanged) {
+        state = { ...state, lastPollAt: Date.now() };
+        return;
+      }
       updateState({
-        status: st,
-        safety: sf,
-        lifecycle: nextLifecycle,
+        status: nextStatus,
+        safety: nextSafety,
+        lifecycle: nextLifecycleStable,
         errorBanner: null,
         lastPollAt: Date.now(),
-        temuBorgAdapter: derived.temuBorgAdapter,
+        temuBorgAdapter: nextBorg,
         pendingTotal: derived.pendingTotal
       });
     } catch (err) {

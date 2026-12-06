@@ -448,3 +448,53 @@ def test_mcp_hub_disable_disconnects_and_timeout_triggers(tmp_path: Path) -> Non
         assert created_sessions[0].closed is True
 
     asyncio.run(scenario())
+
+
+def test_mcp_external_calls_are_concurrency_limited(tmp_path: Path) -> None:
+    class _CountingSession(_FakeMcpSession):
+        inflight = 0
+        max_inflight = 0
+
+        async def call_tool(
+            self, name: str, arguments: dict[str, Any], *, meta: dict[str, Any] | None = None
+        ) -> dict[str, Any]:
+            type(self).inflight += 1
+            type(self).max_inflight = max(type(self).max_inflight, type(self).inflight)
+            try:
+                await asyncio.sleep(0.05)
+                return await super().call_tool(name, arguments, meta=meta)
+            finally:
+                type(self).inflight -= 1
+
+    def factory(cfg: McpServerConfig, cb: Any) -> _CountingSession:
+        return _CountingSession(cfg, cb)
+
+    async def scenario() -> None:
+        hub = McpHubManager(storage_dir=tmp_path / "slots", session_factory=factory)
+        await hub.upsert_server(
+            {
+                "server_id": "slot_notes",
+                "name": "Slot Notes",
+                "transport": "stdio",
+                "command": "python3",
+                "args": ["-m", "notes_mcp"],
+                "default_mode": "read_only",
+                "timeout_seconds": 30.0,
+                "enabled": True,
+            }
+        )
+        await hub.refresh_server("slot_notes")
+        await asyncio.gather(
+            *[
+                hub.call_tool_direct(
+                    server_id="slot_notes",
+                    tool_name="search_notes",
+                    arguments={"query": f"q{idx}"},
+                )
+                for idx in range(8)
+            ]
+        )
+        assert _CountingSession.max_inflight == 4
+        await hub.shutdown()
+
+    asyncio.run(scenario())

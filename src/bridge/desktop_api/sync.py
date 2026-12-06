@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +13,6 @@ from starlette.routing import Route
 from bridge.audit import redact_text
 from bridge.desktop_api.common import DesktopBridgeContext, _json_response, _read_bounded_json
 from bridge.policy import PolicyViolationError
-from bridge.sync.peer_sync import HEADER_PEER_TOKEN
 from bridge.sync.snapshot import (
     MAX_SNAPSHOT_ARCHIVE_BYTES,
     export_encrypted_snapshot,
@@ -85,12 +85,21 @@ def build_sync_routes(ctx: DesktopBridgeContext, _audit: Any) -> list[Route]:
 
     async def peer_receive(request: Request) -> Response:
         try:
-            ctx.peer_sync.verify_incoming_token(request.headers.get(HEADER_PEER_TOKEN))
-            passphrase = str(request.headers.get("X-Tim-Passphrase", ""))
             raw = await request.body()
             if len(raw) > MAX_SNAPSHOT_ARCHIVE_BYTES:
                 raise PolicyViolationError("Incoming peer snapshot exceeds max size")
-            res = ctx.peer_sync.receive_from_peer(archive_bytes=raw, passphrase=passphrase)
+            client_host = request.client.host if request.client is not None else None
+            ctx.peer_sync.authorize_request(
+                method="POST",
+                path="/api/sync/peer/receive",
+                body=raw,
+                headers=request.headers,
+                client_host=client_host,
+            )
+            res = ctx.peer_sync.receive_from_peer(
+                archive_bytes=raw,
+                passphrase=ctx.peer_sync.keyring_passphrase(),
+            )
             return _json_response(res)
         except PolicyViolationError as exc:
             msg = redact_text(str(exc))
@@ -99,10 +108,29 @@ def build_sync_routes(ctx: DesktopBridgeContext, _audit: Any) -> list[Route]:
 
     async def peer_export_stream(request: Request) -> Response:
         try:
-            ctx.peer_sync.verify_incoming_token(request.headers.get(HEADER_PEER_TOKEN))
-            body = await _read_bounded_json(request)
-            passphrase = str(body.get("passphrase", ""))
-            payload = ctx.peer_sync.export_latest_for_peer(passphrase=passphrase)
+            raw_body = await request.body()
+            if len(raw_body) > 4096:
+                return _json_response(
+                    {"error": "Export request body exceeds maximum allowed size"},
+                    status_code=413,
+                )
+            try:
+                parsed = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except json.JSONDecodeError as exc:
+                raise PolicyViolationError("Peer export body must be JSON") from exc
+            if isinstance(parsed, dict) and "passphrase" in parsed:
+                raise PolicyViolationError("Peer export must not include a passphrase")
+            client_host = request.client.host if request.client is not None else None
+            ctx.peer_sync.authorize_request(
+                method="POST",
+                path="/api/sync/peer/export-stream",
+                body=raw_body,
+                headers=request.headers,
+                client_host=client_host,
+            )
+            payload = ctx.peer_sync.export_latest_for_peer(
+                passphrase=ctx.peer_sync.keyring_passphrase()
+            )
             return Response(payload, media_type="application/octet-stream")
         except PolicyViolationError as exc:
             msg = redact_text(str(exc))

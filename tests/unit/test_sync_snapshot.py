@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sqlite3
+import time
 from pathlib import Path
 from typing import Any
 
@@ -21,7 +23,12 @@ from bridge.policy import (
     validate_tailscale_peer_url,
 )
 from bridge.settings_store import SettingsStore, UserSettings
-from bridge.sync import PeerSyncManager, SNAPSHOT_MAGIC, export_encrypted_snapshot, restore_encrypted_snapshot
+from bridge.sync.peer_sync import PeerSyncManager, build_peer_auth_headers
+from bridge.sync.snapshot import (
+    SNAPSHOT_MAGIC,
+    export_encrypted_snapshot,
+    restore_encrypted_snapshot,
+)
 
 
 def _seed_sample_state(data_dir: Path, settings_dir: Path) -> None:
@@ -189,6 +196,7 @@ def test_tailscale_peer_sync_network_policy_and_roundtrip(tmp_path: Path) -> Non
     node_b_cfg.mkdir()
 
     set_runtime_secret("peer_sync_token", "tailscale_preshared_secret_987654321")
+    set_runtime_secret("peer_sync_passphrase", "peer_sync_pass_123")
     settings_a = UserSettings(
         peer_sync_enabled=True,
         peer_sync_bind_host="100.64.0.1",
@@ -228,6 +236,45 @@ def test_tailscale_peer_sync_network_policy_and_roundtrip(tmp_path: Path) -> Non
         res = asyncio.run(mgr_a.push_to_peer(passphrase="peer_sync_pass_123"))
         assert res["pushed"] is True
         assert ConversationStore(node_b_data / "conversations.db").get_thread("t_snap") is not None
+
+        blocked = UserSettings(
+            peer_sync_enabled=True,
+            peer_sync_bind_host="100.64.0.1",
+            peer_sync_target_url="http://100.64.0.2:8770",
+            peer_sync_allowed_peers=["100.64.9.9"],
+        )
+        blocked_mgr = PeerSyncManager(
+            data_dir=node_a_data,
+            settings_dir=node_a_cfg,
+            settings_getter=lambda: blocked,
+        )
+        with pytest.raises(PolicyViolationError, match="allowlist"):
+            asyncio.run(blocked_mgr.push_to_peer(passphrase="peer_sync_pass_123"))
+
+        token = "tailscale_preshared_secret_987654321"
+        replay_body = b"not-a-snapshot"
+        replay_headers = build_peer_auth_headers(
+            token, "POST", "/api/sync/peer/receive", replay_body
+        )
+        with TestClient(app_b) as client:
+            first = client.post(
+                "/api/sync/peer/receive", content=replay_body, headers=replay_headers
+            )
+            assert first.status_code == 400
+            second = client.post(
+                "/api/sync/peer/receive", content=replay_body, headers=replay_headers
+            )
+            assert second.status_code == 400
+            assert "nonce" in second.text.lower()
+
+        local_db = node_b_data / "conversations.db"
+        original = local_db.read_bytes()
+        local_db.write_bytes(original + b" ")
+        future = time.time() + 120
+        os.utime(local_db, (future, future))
+        with pytest.raises(PolicyViolationError, match="conflicts with newer local"):
+            asyncio.run(mgr_a.push_to_peer(passphrase="peer_sync_pass_123"))
+        assert local_db.read_bytes() == original + b" "
 
         # Non-private client IP on ASGI scope is rejected
         async def _send_with_public_ip() -> dict[str, Any]:
@@ -277,6 +324,7 @@ def test_tailscale_peer_sync_network_policy_and_roundtrip(tmp_path: Path) -> Non
             assert big_resp.status_code == 413
     finally:
         set_runtime_secret("peer_sync_token", None)
+        set_runtime_secret("peer_sync_passphrase", None)
 
 
 def test_snapshot_rejects_traversal_and_secret_material(tmp_path: Path) -> None:

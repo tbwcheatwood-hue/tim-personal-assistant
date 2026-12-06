@@ -161,6 +161,7 @@ class UserSettings(BaseModel):
     peer_sync_port: int = Field(default=8770, ge=1024, le=65535)
     peer_sync_target_url: str = ""
     peer_sync_node_name: str = ""
+    peer_sync_allowed_peers: list[str] = Field(default_factory=list)
 
     @field_validator("default_gemini_model")
     @classmethod
@@ -309,6 +310,18 @@ class UserSettings(BaseModel):
         if len(cleaned) > 64:
             raise ValueError("peer_sync_node_name exceeds 64 characters")
         return cleaned
+
+    @field_validator("peer_sync_allowed_peers")
+    @classmethod
+    def _validate_peer_allowlist(cls, value: list[str]) -> list[str]:
+        out: list[str] = []
+        for item in value:
+            host = validate_tailscale_bind_host(str(item or ""))
+            if host not in out:
+                out.append(host)
+        if len(out) > 32:
+            raise ValueError("peer_sync_allowed_peers exceeds 32 entries")
+        return out
 
     @field_validator("alert_quiet_start", "alert_quiet_end", "daily_briefing_time")
     @classmethod

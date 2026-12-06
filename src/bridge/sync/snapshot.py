@@ -13,6 +13,7 @@ import tarfile
 import tempfile
 import threading
 from collections.abc import Callable
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -146,6 +147,31 @@ def _verify_sqlite_integrity(db_path: Path) -> None:
 
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def _reject_conflicting_newer_local(
+    manifest: dict[str, Any],
+    planned_writes: list[tuple[Path, bytes, str]],
+) -> None:
+    """Refuse a peer restore that would overwrite newer local bytes."""
+    created_raw = str(manifest.get("created_at") or "")
+    try:
+        created = datetime.fromisoformat(created_raw)
+    except ValueError as exc:
+        raise PolicyViolationError("Snapshot manifest created_at is invalid") from exc
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    for dst, blob, _kind in planned_writes:
+        if not dst.is_file():
+            continue
+        current = dst.read_bytes()
+        if _sha256_bytes(current) == _sha256_bytes(blob):
+            continue
+        local_mtime = datetime.fromtimestamp(dst.stat().st_mtime, timezone.utc)
+        if local_mtime > created:
+            raise PolicyViolationError(
+                f"Peer snapshot conflicts with newer local file {dst.name}"
+            )
 
 
 def build_encrypted_snapshot_bytes(
@@ -322,6 +348,7 @@ def restore_encrypted_snapshot_bytes(
     data_dir: Path,
     settings_dir: Path,
     swap_hook: Callable[[Path, Path], None] | None = None,
+    reject_if_local_newer: bool = False,
 ) -> dict[str, Any]:
     """Decrypt, SHA-256 verify, and atomically restore a snapshot with automatic rollback."""
     with _SNAPSHOT_LOCK:
@@ -331,6 +358,7 @@ def restore_encrypted_snapshot_bytes(
             data_dir=data_dir,
             settings_dir=settings_dir,
             swap_hook=swap_hook,
+            reject_if_local_newer=reject_if_local_newer,
         )
 
 
@@ -341,6 +369,7 @@ def _restore_encrypted_snapshot_bytes_locked(
     data_dir: Path,
     settings_dir: Path,
     swap_hook: Callable[[Path, Path], None] | None = None,
+    reject_if_local_newer: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(archive_bytes, (bytes, bytearray)) or len(archive_bytes) > MAX_SNAPSHOT_ARCHIVE_BYTES:
         raise PolicyViolationError("Snapshot archive exceeds allowed size or is invalid")
@@ -436,6 +465,9 @@ def _restore_encrypted_snapshot_bytes_locked(
         else:
             raise PolicyViolationError(f"Unsupported restore target: {rel}")
         planned_writes.append((dst, blob, kind))
+
+    if reject_if_local_newer:
+        _reject_conflicting_newer_local(manifest, planned_writes)
 
     with tempfile.TemporaryDirectory(prefix="tim_snap_restore_") as tmp:
         tmp_root = Path(tmp)

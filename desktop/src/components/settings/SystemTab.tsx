@@ -600,7 +600,8 @@ export const SystemTab: React.FC<SystemTabProps> = ({
           <h3>Tailscale / Private Peer Sync (Disabled by Default)</h3>
           <p className="muted-note">
             Restricted strictly to loopback, RFC1918, or Tailscale CGNAT (<code>100.64.0.0/10</code>).
-            Authenticated via OS keyring pre-shared token.
+            Peers authenticate with an OS keyring token, a one-time replay nonce, and an explicit
+            allowlist. The snapshot passphrase stays in the keyring and is never sent to a peer.
           </p>
           <div className="settings-grid">
             <MechanicalSwitch
@@ -634,6 +635,24 @@ export const SystemTab: React.FC<SystemTabProps> = ({
               />
             </label>
             <label className="settings-field">
+              <span>Allowed Peer IPs (comma-separated)</span>
+              <input
+                type="text"
+                className="text-input"
+                value={(current.peer_sync_allowed_peers ?? []).join(", ")}
+                onChange={(e) =>
+                  setDraft({
+                    ...current,
+                    peer_sync_allowed_peers: e.target.value
+                      .split(",")
+                      .map((item) => item.trim())
+                      .filter((item) => item.length > 0)
+                  })
+                }
+                placeholder="100.64.0.2"
+              />
+            </label>
+            <label className="settings-field">
               <span>Pre-Shared Peer Token (OS Keyring)</span>
               <div className="action-row">
                 <input
@@ -660,15 +679,30 @@ export const SystemTab: React.FC<SystemTabProps> = ({
               </div>
             </label>
             <label className="settings-field">
-              <span>Sync Transfer Passphrase (for payload encryption)</span>
-              <input
-                type="password"
-                className="text-input"
-                value={peerPassphrase}
-                onChange={(e) => setPeerPassphrase(e.target.value)}
-                placeholder="Shared sync passphrase (min 8 chars)"
-                autoComplete="off"
-              />
+              <span>Sync Passphrase (OS Keyring, never transmitted)</span>
+              <div className="action-row">
+                <input
+                  type="password"
+                  className="text-input"
+                  value={peerPassphrase}
+                  onChange={(e) => setPeerPassphrase(e.target.value)}
+                  placeholder="Shared sync passphrase (min 8 chars)"
+                  autoComplete="off"
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy || peerPassphrase.length < 8}
+                  onClick={() =>
+                    void runAction(async () => {
+                      await bridgeApi.setApiKey("peer_sync_passphrase", peerPassphrase);
+                      setPeerPassphrase("");
+                    }, "Peer sync passphrase saved in OS keyring.")
+                  }
+                >
+                  Save Passphrase
+                </button>
+              </div>
             </label>
             <div className="action-row">
               <button
@@ -682,7 +716,8 @@ export const SystemTab: React.FC<SystemTabProps> = ({
                       peer_sync_bind_host: current.peer_sync_bind_host ?? "127.0.0.1",
                       peer_sync_port: current.peer_sync_port ?? 8770,
                       peer_sync_target_url: current.peer_sync_target_url ?? "",
-                      peer_sync_node_name: current.peer_sync_node_name ?? ""
+                      peer_sync_node_name: current.peer_sync_node_name ?? "",
+                      peer_sync_allowed_peers: current.peer_sync_allowed_peers ?? []
                     });
                   }, "Peer sync preferences saved.")
                 }

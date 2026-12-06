@@ -409,6 +409,7 @@ export interface UserSettings {
   peer_sync_port?: number;
   peer_sync_target_url?: string;
   peer_sync_node_name?: string;
+  peer_sync_allowed_peers?: string[];
 }
 
 export interface SettingsResponse {
@@ -905,7 +906,9 @@ export interface PeerSyncStatus {
   bind_port: number;
   bind_host_valid: boolean;
   target_url: string;
+  allowed_peers?: string[];
   token_configured: boolean;
+  passphrase_configured?: boolean;
   token_source: string;
   last_sync_at: string | null;
   last_sync_direction: string | null;

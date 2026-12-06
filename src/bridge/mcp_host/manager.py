@@ -41,6 +41,7 @@ from bridge.policy_patterns import contains_secret_like_material
 
 MAX_MCP_CONFIG_BYTES = 128 * 1024
 ELICITATION_WAIT_SECONDS = 120.0
+MAX_CONCURRENT_EXTERNAL_CALLS = 4
 
 
 def _now_iso() -> str:
@@ -92,6 +93,7 @@ class McpHubManager:
         self._tasks: dict[str, McpTaskRecord] = {}
         self._elicitations: dict[str, McpElicitationRequest] = {}
         self._elicitation_futures: dict[str, asyncio.Future[dict[str, Any]]] = {}
+        self._call_slots = asyncio.Semaphore(MAX_CONCURRENT_EXTERNAL_CALLS)
         self._audit = get_audit_logger()
         self._load_configs()
 
@@ -484,10 +486,11 @@ class McpHubManager:
 
         meta = {"ttl": int(task_ttl_ms)} if isinstance(task_ttl_ms, int) else None
         try:
-            raw = await asyncio.wait_for(
-                sess.call_tool(tool.name, validated_args, meta=meta),
-                timeout=cfg.timeout_seconds,
-            )
+            async with self._call_slots:
+                raw = await asyncio.wait_for(
+                    sess.call_tool(tool.name, validated_args, meta=meta),
+                    timeout=cfg.timeout_seconds,
+                )
         except asyncio.TimeoutError as exc:
             self._audit.record(
                 "mcp_hub.tool.timeout",
