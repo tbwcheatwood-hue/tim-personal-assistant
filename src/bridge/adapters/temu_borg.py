@@ -215,7 +215,28 @@ class TemuBorgAdapter:
                 "error": None,
             }
 
-        url, http_res = await self._fetch("/api/node/identity", use_api_key=False)
+        try:
+            url, http_res = await self._fetch("/api/node/identity", use_api_key=False)
+        except PolicyViolationError as exc:
+            err = redact_text(str(exc))
+            self._audit.record(
+                "adapter.temu_borg.identity", outcome="rejected", details={"error": err}
+            )
+            return {
+                "service_id": self.service_id,
+                "status": "rejected",
+                "source": "policy",
+                "observed_at": observed_at,
+                "latency_ms": 0.0,
+                "simulated": False,
+                "untrusted_data": True,
+                "gpus": [],
+                "models": [],
+                "loaded_models": [],
+                "total_count": 0,
+                "truncated": False,
+                "error": err,
+            }
         if http_res.status != "healthy" or http_res.payload is None:
             err = redact_text(http_res.error or f"HTTP failure: {http_res.status}")
             self._audit.record(
@@ -291,7 +312,27 @@ class TemuBorgAdapter:
             }
 
         key, key_src = get_temu_borg_api_key()
-        url, http_res = await self._fetch(self._spec.models_path, use_api_key=True)
+        try:
+            url, http_res = await self._fetch(self._spec.models_path, use_api_key=True)
+        except PolicyViolationError as exc:
+            err = redact_text(str(exc))
+            self._audit.record(
+                "adapter.temu_borg.models", outcome="rejected", details={"error": err}
+            )
+            return {
+                "service_id": self.service_id,
+                "status": "rejected",
+                "source": "policy",
+                "observed_at": observed_at,
+                "latency_ms": 0.0,
+                "simulated": False,
+                "untrusted_data": True,
+                "key_configured": bool(key),
+                "models": [],
+                "count": 0,
+                "truncated": False,
+                "error": err,
+            }
         if http_res.status != "healthy" or http_res.payload is None:
             err = redact_text(http_res.error or f"Temu Borg returned {http_res.status}")
             self._audit.record(
@@ -356,7 +397,25 @@ class TemuBorgAdapter:
             }
 
         key, key_src = get_temu_borg_api_key()
-        url, http_res = await self._fetch("/orchestrator/status", use_api_key=True)
+        try:
+            url, http_res = await self._fetch("/orchestrator/status", use_api_key=True)
+        except PolicyViolationError as exc:
+            err = redact_text(str(exc))
+            self._audit.record(
+                "adapter.temu_borg.orchestrator", outcome="rejected", details={"error": err}
+            )
+            return {
+                "service_id": self.service_id,
+                "status": "rejected",
+                "source": "policy",
+                "observed_at": observed_at,
+                "latency_ms": 0.0,
+                "simulated": False,
+                "untrusted_data": True,
+                "key_configured": bool(key),
+                "orchestrator": {},
+                "error": err,
+            }
         if http_res.status != "healthy" or http_res.payload is None:
             err = redact_text(http_res.error or f"Temu Borg returned {http_res.status}")
             self._audit.record(

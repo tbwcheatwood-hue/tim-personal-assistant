@@ -20,7 +20,7 @@ from bridge.version import get_version
 
 MAX_TOOL_RESULT_BYTES = 64 * 1024
 
-_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+_RAW_TOOL_SPECS: tuple[dict[str, Any], ...] = (
     {
         "name": "bridge_capabilities",
         "description": (
@@ -295,6 +295,22 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
 )
 
+_TOOL_SPECS: tuple[dict[str, Any], ...] = tuple(
+    {
+        **spec,
+        "parameters": {
+            **spec["parameters"],
+            "additionalProperties": False,
+        },
+    }
+    for spec in _RAW_TOOL_SPECS
+)
+
+_TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
+    spec["name"]: frozenset(spec["parameters"].get("properties", {}).keys())
+    for spec in _TOOL_SPECS
+}
+
 GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
     {"type": "function", **spec} for spec in _TOOL_SPECS
 ]
@@ -361,7 +377,6 @@ class BridgeToolExecutor:
         self, name: str, arguments: dict[str, Any] | None
     ) -> tuple[dict[str, Any], dict[str, str] | None]:
         """Execute one allowlisted LLM tool and return (redacted_result, queued_meta)."""
-        args = arguments if isinstance(arguments, dict) else {}
         if name not in ALLOWED_LLM_TOOLS:
             err = f"Tool {redact_text(str(name)[:64])!r} is not allowlisted for assistant calls"
             self._audit.record(
@@ -376,6 +391,18 @@ class BridgeToolExecutor:
         queued: dict[str, str] | None = None
 
         try:
+            if arguments is not None and not isinstance(arguments, dict):
+                raise PolicyViolationError("Tool arguments must be a JSON object")
+            args = arguments if isinstance(arguments, dict) else {}
+            unknown_keys = set(args.keys()) - _TOOL_ALLOWED_ARGS[name]
+            if unknown_keys:
+                raise PolicyViolationError(
+                    f"Unsupported arguments for {name}: {sorted(unknown_keys)}"
+                )
+            if config.kill_switch and name in {"memory_propose", "action_preview"}:
+                raise PolicyViolationError(
+                    "Kill switch is active; proposals and action previews are halted"
+                )
             if name == "bridge_capabilities":
                 result: dict[str, Any] = {
                     "version": get_version(),

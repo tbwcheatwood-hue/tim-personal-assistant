@@ -1,4 +1,6 @@
 import React, { useEffect, useState } from "react";
+import { layoutStore, type ThemePreset, type UiScale, useLayoutSelector } from "../stores/layoutStore";
+import { MechanicalSwitch } from "./MechanicalSwitch";
 import type {
   AllowlistNodeEntry,
   AllowlistServiceEntry,
@@ -474,17 +476,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   {availableAdapters.map((aid) => {
                     const enabled = !current.disabled_adapters.includes(aid);
                     return (
-                      <label key={aid} className="settings-check-row">
-                        <input
-                          type="checkbox"
-                          checked={enabled}
-                          onChange={() => handleToggleAdapter(aid)}
-                          data-testid={`adapter-toggle-${aid}`}
-                        />
-                        <span>
-                          <strong>{ADAPTER_LABELS[aid] ?? aid}</strong> <code>({aid})</code>
-                        </span>
-                      </label>
+                      <MechanicalSwitch
+                        key={aid}
+                        label={`${ADAPTER_LABELS[aid] ?? aid} (${aid})`}
+                        description={enabled ? "Enabled" : "Disabled"}
+                        checked={enabled}
+                        spread
+                        variant="accent"
+                        testId={`adapter-toggle-${aid}`}
+                        onChange={() => handleToggleAdapter(aid)}
+                      />
                     );
                   })}
                 </div>
@@ -671,40 +672,42 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       {section === "security" ? (
         <div className="card" data-testid="settings-section-security">
           <h3>Runtime Security Boundaries</h3>
-          <div className="action-row">
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
+          <div className="settings-toggle-list">
+            <MechanicalSwitch
+              label={`Read-Only Mode (${safety.read_only_mode ? "ON" : "OFF"})`}
+              description="Blocks all state-changing tool proposals and actions"
+              checked={safety.read_only_mode}
+              spread
+              variant="accent"
+              onChange={() =>
                 void runAction(async () => {
                   await onToggleSafety({ readOnlyMode: !safety.read_only_mode });
                 })
               }
-            >
-              Read-Only Mode: {safety.read_only_mode ? "ON" : "OFF"}
-            </button>
-            <button
-              type="button"
-              className="btn"
-              onClick={() =>
+            />
+            <MechanicalSwitch
+              label={`Controlled Actions (${safety.actions_enabled ? "ENABLED" : "DISABLED"})`}
+              description="Requires Read-Only Mode OFF plus explicit operator approval per action"
+              checked={safety.actions_enabled}
+              spread
+              onChange={() =>
                 void runAction(async () => {
                   await onToggleSafety({ actionsEnabled: !safety.actions_enabled });
                 })
               }
-            >
-              Controlled Actions: {safety.actions_enabled ? "ENABLED" : "DISABLED"}
-            </button>
-            <button
-              type="button"
-              className={`btn ${safety.kill_switch ? "btn-kill-active" : "btn-danger"}`}
-              onClick={() =>
+            />
+            <MechanicalSwitch
+              label={`Kill Switch (${safety.kill_switch ? "ENGAGED" : "Ready"})`}
+              description="Immediately halts assistant execution and controlled actions"
+              checked={safety.kill_switch}
+              spread
+              variant="danger"
+              onChange={() =>
                 void runAction(async () => {
                   await onToggleSafety({ killSwitch: !safety.kill_switch });
                 })
               }
-            >
-              Kill Switch: {safety.kill_switch ? "ENGAGED" : "Ready"}
-            </button>
+            />
           </div>
 
           <hr className="settings-divider" />
@@ -897,139 +900,264 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       ) : null}
 
       {section === "system" ? (
-        <div className="card" data-testid="settings-section-system">
-          <h3>Appearance &amp; System Integration</h3>
-          {current ? (
-            <div className="settings-grid">
-              <label className="settings-field">
-                <span>Theme Contrast</span>
-                <select
-                  className="select-input"
-                  value={current.theme}
-                  onChange={(e) =>
-                    setDraft({
-                      ...current,
-                      theme: e.target.value as "dark-high-contrast" | "dark-slate"
-                    })
-                  }
-                >
-                  <option value="dark-high-contrast">Dark High Contrast</option>
-                  <option value="dark-slate">Dark Slate</option>
-                </select>
-              </label>
-              <label className="settings-field">
-                <span>Text Size</span>
-                <select
-                  className="select-input"
-                  value={current.font_scale}
-                  onChange={(e) =>
-                    setDraft({ ...current, font_scale: e.target.value as "normal" | "large" })
-                  }
-                >
-                  <option value="normal">Normal (14px)</option>
-                  <option value="large">Large (16px)</option>
-                </select>
-              </label>
-              <label className="settings-check-row">
-                <input
-                  type="checkbox"
-                  checked={current.launch_on_startup}
-                  onChange={(e) =>
-                    setDraft({ ...current, launch_on_startup: e.target.checked })
-                  }
-                />
-                <span>Launch assistant automatically on desktop login</span>
-              </label>
-              <div className="action-row">
-                <button
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={busy}
-                  onClick={() =>
-                    void runAction(async () => {
-                      await onSetLaunchOnStartup(current.launch_on_startup);
-                      await onSaveSettings({
-                        theme: current.theme,
-                        font_scale: current.font_scale,
-                        launch_on_startup: current.launch_on_startup
-                      });
-                    }, "Appearance and startup preferences saved.")
-                  }
-                >
-                  Save Appearance &amp; Startup
-                </button>
-              </div>
-            </div>
-          ) : null}
+        <SystemAppearanceSection
+          current={current}
+          busy={busy}
+          shortcutStatus={shortcutStatus}
+          includeDesktopShortcut={includeDesktopShortcut}
+          confirmOverwritePaths={confirmOverwritePaths}
+          setDraft={setDraft}
+          setIncludeDesktopShortcut={setIncludeDesktopShortcut}
+          setConfirmOverwritePaths={setConfirmOverwritePaths}
+          runAction={runAction}
+          onSaveSettings={onSaveSettings}
+          onSetLaunchOnStartup={onSetLaunchOnStartup}
+          onCheckShortcut={onCheckShortcut}
+          handleShortcutClick={handleShortcutClick}
+          handleConfirmShortcutOverwrite={handleConfirmShortcutOverwrite}
+        />
+      ) : null}
+    </section>
+  );
+};
 
-          <hr className="settings-divider" />
 
-          <h3>Desktop Shortcut</h3>
-          <p className="muted-note">
-            App Menu: <code>{shortcutStatus?.app_menu_path ?? "Not checked"}</code> (
-            {shortcutStatus?.app_menu_exists ? "exists" : "missing"})
-            {shortcutStatus?.desktop_path ? (
-              <>
-                {" "}
-                | Desktop: <code>{shortcutStatus.desktop_path}</code> (
-                {shortcutStatus.desktop_exists ? "exists" : "missing"})
-              </>
-            ) : null}
-          </p>
+interface SystemAppearanceSectionProps {
+  current: UserSettings | null;
+  busy: boolean;
+  shortcutStatus: ShortcutStatus | null;
+  includeDesktopShortcut: boolean;
+  confirmOverwritePaths: string[] | null;
+  setDraft: React.Dispatch<React.SetStateAction<UserSettings | null>>;
+  setIncludeDesktopShortcut: React.Dispatch<React.SetStateAction<boolean>>;
+  setConfirmOverwritePaths: React.Dispatch<React.SetStateAction<string[] | null>>;
+  runAction: (fn: () => Promise<void>, okMessage?: string) => Promise<void>;
+  onSaveSettings: (patch: Partial<UserSettings>) => Promise<void>;
+  onSetLaunchOnStartup: (enabled: boolean) => Promise<void>;
+  onCheckShortcut: () => Promise<ShortcutStatus>;
+  handleShortcutClick: () => Promise<void>;
+  handleConfirmShortcutOverwrite: () => Promise<void>;
+}
+
+const THEME_OPTIONS: Array<{ id: ThemePreset; title: string; subtitle: string }> = [
+  {
+    id: "lavender-olive-copper",
+    title: "Lavender-Olive & Copper",
+    subtitle: "#0B0C0E canvas, #B8A1E3 lavender, #7D8E5A olive, #C87D55 focus"
+  },
+  {
+    id: "copper-slate",
+    title: "Copper-Slate",
+    subtitle: "Slate-black canvas, steel surfaces, warm copper primary, amber/teal"
+  },
+  {
+    id: "high-contrast-mono",
+    title: "High-Contrast Mono",
+    subtitle: "Pure black/white surfaces with stark semantic status colors"
+  }
+];
+
+const SCALE_OPTIONS: UiScale[] = [90, 100, 115, 130];
+
+const SystemAppearanceSection: React.FC<SystemAppearanceSectionProps> = ({
+  current,
+  busy,
+  shortcutStatus,
+  includeDesktopShortcut,
+  confirmOverwritePaths,
+  setDraft,
+  setIncludeDesktopShortcut,
+  setConfirmOverwritePaths,
+  runAction,
+  onSaveSettings,
+  onSetLaunchOnStartup,
+  onCheckShortcut,
+  handleShortcutClick,
+  handleConfirmShortcutOverwrite
+}) => {
+  const theme = useLayoutSelector((s) => s.theme);
+  const uiScale = useLayoutSelector((s) => s.uiScale);
+  const customTitlebar = useLayoutSelector((s) => s.customTitlebar);
+
+  return (
+    <div className="card" data-testid="settings-section-system">
+      <h3>Workstation Theme &amp; UI Scale</h3>
+      <div className="theme-preset-grid">
+        {THEME_OPTIONS.map((opt) => (
+          <button
+            key={opt.id}
+            type="button"
+            className={`theme-preset-btn ${theme === opt.id ? "active" : ""}`}
+            data-testid={`theme-btn-${opt.id}`}
+            onClick={() => layoutStore.setTheme(opt.id)}
+          >
+            <strong>{opt.title}</strong>
+            <span className="muted-note">{opt.subtitle}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="settings-grid">
+        <label className="settings-field">
+          <span>Active Theme Preset</span>
+          <select
+            className="select-input"
+            value={theme}
+            data-testid="theme-preset-select"
+            onChange={(e) => layoutStore.setTheme(e.target.value as ThemePreset)}
+          >
+            {THEME_OPTIONS.map((opt) => (
+              <option key={opt.id} value={opt.id}>
+                {opt.title}
+              </option>
+            ))}
+          </select>
+        </label>
+
+        <div className="settings-field">
+          <span>UI Scale ({uiScale}%)</span>
+          <div className="scale-segment">
+            {SCALE_OPTIONS.map((scale) => (
+              <button
+                key={scale}
+                type="button"
+                className={`btn btn-sm ${uiScale === scale ? "btn-primary" : ""}`}
+                data-testid={`ui-scale-${scale}`}
+                onClick={() => layoutStore.setUiScale(scale)}
+              >
+                {scale}%
+              </button>
+            ))}
+          </div>
+        </div>
+      </div>
+
+      <div className="settings-toggle-list">
+        <MechanicalSwitch
+          label="Custom Frameless Titlebar"
+          description="Disable to fall back to native OS window borders and titlebar"
+          checked={customTitlebar}
+          spread
+          variant="accent"
+          testId="toggle-custom-titlebar"
+          onChange={(next) => layoutStore.setCustomTitlebar(next)}
+        />
+      </div>
+
+      <div className="action-row">
+        <button
+          type="button"
+          className="btn"
+          data-testid="settings-reset-layout-btn"
+          onClick={() => layoutStore.resetLayout()}
+        >
+          Reset Workspace Layout
+        </button>
+      </div>
+
+      <hr className="settings-divider" />
+
+      <h3>System Startup &amp; Bridge Preferences</h3>
+      {current ? (
+        <div className="settings-grid">
           <label className="settings-check-row">
             <input
               type="checkbox"
-              checked={includeDesktopShortcut}
-              onChange={(e) => setIncludeDesktopShortcut(e.target.checked)}
+              checked={current.launch_on_startup}
+              onChange={(e) =>
+                setDraft({ ...current, launch_on_startup: e.target.checked })
+              }
             />
-            <span>Also place shortcut on Desktop</span>
+            <span>Launch assistant automatically on desktop login</span>
           </label>
           <div className="action-row">
             <button
               type="button"
-              className="btn"
+              className="btn btn-primary"
               disabled={busy}
-              onClick={() => void runAction(async () => void (await onCheckShortcut()))}
+              onClick={() =>
+                void runAction(async () => {
+                  await onSetLaunchOnStartup(current.launch_on_startup);
+                  await onSaveSettings({
+                    theme: current.theme,
+                    font_scale: current.font_scale,
+                    launch_on_startup: current.launch_on_startup
+                  });
+                }, "Appearance and startup preferences saved.")
+              }
             >
-              Check Shortcut Status
+              Save Appearance &amp; Startup
+            </button>
+          </div>
+        </div>
+      ) : null}
+
+      <hr className="settings-divider" />
+
+      <h3>Desktop Shortcut</h3>
+      <p className="muted-note">
+        App Menu: <code>{shortcutStatus?.app_menu_path ?? "Not checked"}</code> (
+        {shortcutStatus?.app_menu_exists ? "exists" : "missing"})
+        {shortcutStatus?.desktop_path ? (
+          <>
+            {" "}
+            | Desktop: <code>{shortcutStatus.desktop_path}</code> (
+            {shortcutStatus.desktop_exists ? "exists" : "missing"})
+          </>
+        ) : null}
+      </p>
+      <label className="settings-check-row">
+        <input
+          type="checkbox"
+          checked={includeDesktopShortcut}
+          onChange={(e) => setIncludeDesktopShortcut(e.target.checked)}
+        />
+        <span>Also place shortcut on Desktop</span>
+      </label>
+      <div className="action-row">
+        <button
+          type="button"
+          className="btn"
+          disabled={busy}
+          onClick={() => void runAction(async () => void (await onCheckShortcut()))}
+        >
+          Check Shortcut Status
+        </button>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={busy}
+          onClick={() => void handleShortcutClick()}
+          data-testid="create-shortcut-btn"
+        >
+          Create / Repair Desktop Shortcut
+        </button>
+      </div>
+      {confirmOverwritePaths && confirmOverwritePaths.length > 0 ? (
+        <div className="error-banner" data-testid="shortcut-overwrite-confirm">
+          <p>
+            Existing shortcut(s) found at{" "}
+            <code>{confirmOverwritePaths.join(", ")}</code>. Overwrite cleanly?
+          </p>
+          <div className="action-row">
+            <button
+              type="button"
+              className="btn btn-danger"
+              onClick={() => void handleConfirmShortcutOverwrite()}
+              data-testid="confirm-overwrite-shortcut-btn"
+            >
+              Confirm Overwrite
             </button>
             <button
               type="button"
-              className="btn btn-primary"
-              disabled={busy}
-              onClick={() => void handleShortcutClick()}
-              data-testid="create-shortcut-btn"
+              className="btn"
+              onClick={() => setConfirmOverwritePaths(null)}
             >
-              Create / Repair Desktop Shortcut
+              Cancel
             </button>
           </div>
-          {confirmOverwritePaths && confirmOverwritePaths.length > 0 ? (
-            <div className="error-banner" data-testid="shortcut-overwrite-confirm">
-              <p>
-                Existing shortcut(s) found at{" "}
-                <code>{confirmOverwritePaths.join(", ")}</code>. Overwrite cleanly?
-              </p>
-              <div className="action-row">
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  onClick={() => void handleConfirmShortcutOverwrite()}
-                  data-testid="confirm-overwrite-shortcut-btn"
-                >
-                  Confirm Overwrite
-                </button>
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => setConfirmOverwritePaths(null)}
-                >
-                  Cancel
-                </button>
-              </div>
-            </div>
-          ) : null}
         </div>
       ) : null}
-    </section>
+    </div>
   );
 };

@@ -13,6 +13,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::{Mutex, RwLock};
 
 const MAX_AUTO_RESTARTS: u32 = 3;
+const MAX_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct BridgeEndpoint {
@@ -398,6 +399,9 @@ impl BridgeManager {
 
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
+            if buffer.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+                return Err("Chat stream frame exceeded 2 MiB buffer limit".to_string());
+            }
             buffer.extend_from_slice(&chunk);
 
             for frame in drain_sse_frames(&mut buffer) {

@@ -83,7 +83,11 @@ class STTService:
                 "simulated": True,
                 "max_seconds": self._config.voice_max_seconds,
             }
-        info = await self._recorder.start()
+        info = (
+            await self._recorder.start(device=self._config.voice_input_device)
+            if self._config.voice_input_device
+            else await self._recorder.start()
+        )
         self._audit.record(
             "voice.stt.start",
             outcome="ok",

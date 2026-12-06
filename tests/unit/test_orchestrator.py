@@ -346,3 +346,48 @@ async def test_gemini_provider_closes_stream_and_client_on_early_abort(
     await asyncio.sleep(0.05)
     assert closed["client"] is True
     assert closed["stream"] is True
+
+
+
+@pytest.mark.asyncio
+async def test_tool_schemas_forbid_extra_args_and_kill_switch_blocks_chat(tmp_path: Path) -> None:
+    from bridge.orchestrator.tools import _TOOL_SPECS
+
+    for spec in _TOOL_SPECS:
+        assert spec["parameters"].get("additionalProperties") is False
+
+    executor, mem, actions, safety = _make_executor(tmp_path)
+    bad_res, _ = await executor.execute(
+        "bridge_capabilities", {"unexpected_field": "injection"}
+    )
+    assert "Unsupported arguments" in bad_res["error"]
+
+    safety.update(kill_switch=True, actor="tim")
+    prop_res, _ = await executor.execute(
+        "memory_propose",
+        {"namespace": "proj", "operation": "create", "key": "k", "value": "v"},
+    )
+    assert "Kill switch" in prop_res["error"]
+
+    act_res, _ = await executor.execute(
+        "action_preview",
+        {"action_name": "bounded_text_preview", "args": {"text": "hi"}},
+    )
+    assert "Kill switch" in act_res["error"]
+
+    router = OrchestratorRouter(
+        base_config=executor.effective_config(),
+        safety_state=safety,
+        registry=create_default_registry(),
+        memory=mem,
+        actions=actions,
+    )
+    events = [
+        ev
+        async for ev in router.stream_chat(
+            provider="gemini", model="gemini-4-hydrogen", message="Hello"
+        )
+    ]
+    assert events == [
+        {"type": "error", "error": "Kill switch is active; assistant execution is halted"}
+    ]

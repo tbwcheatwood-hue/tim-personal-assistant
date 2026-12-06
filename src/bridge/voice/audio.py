@@ -175,7 +175,7 @@ class AudioRecorder:
     def is_recording(self) -> bool:
         return self._active
 
-    async def start(self) -> dict[str, Any]:
+    async def start(self, *, device: str | None = None) -> dict[str, Any]:
         """Start capturing mono 16 kHz s16le audio from the local microphone."""
         async with self._lock:
             if self._active:
@@ -211,12 +211,18 @@ class AudioRecorder:
 
                 stream: Any = None
                 try:
-                    stream = sd.RawInputStream(
-                        samplerate=self._sample_rate,
-                        channels=1,
-                        dtype="int16",
-                        callback=_callback,
-                    )
+                    stream_kwargs: dict[str, Any] = {
+                        "samplerate": self._sample_rate,
+                        "channels": 1,
+                        "dtype": "int16",
+                        "callback": _callback,
+                    }
+                    if device is not None and str(device).strip():
+                        cleaned_dev = str(device).strip()
+                        stream_kwargs["device"] = (
+                            int(cleaned_dev) if cleaned_dev.isdigit() else cleaned_dev
+                        )
+                    stream = sd.RawInputStream(**stream_kwargs)
                     stream.start()
                     self._sd_stream = stream
                 except Exception:

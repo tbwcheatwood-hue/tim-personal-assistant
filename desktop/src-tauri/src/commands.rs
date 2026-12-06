@@ -19,6 +19,37 @@ fn validate_safe_id(id: &str) -> Result<&str, String> {
     Ok(trimmed)
 }
 
+fn validate_bounded_text(
+    text: &str,
+    field: &str,
+    min_len: usize,
+    max_len: usize,
+) -> Result<String, String> {
+    if text.contains('\0') {
+        return Err(format!("{field} contains prohibited null byte"));
+    }
+    let trimmed = text.trim();
+    if trimmed.len() < min_len {
+        return Err(format!("{field} must not be empty"));
+    }
+    if trimmed.len() > max_len {
+        return Err(format!("{field} exceeds {max_len} bytes"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_json_object_size(val: &Value, field: &str) -> Result<(), String> {
+    if !val.is_object() {
+        return Err(format!("{field} must be a JSON object"));
+    }
+    let serialized = serde_json::to_vec(val)
+        .map_err(|e| format!("Failed serializing {field}: {e}"))?;
+    if serialized.len() > 65_536 {
+        return Err(format!("{field} exceeds 64 KiB size limit"));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn get_bridge_status(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
     bridge.request_json(Method::GET, "/api/status", None).await
@@ -39,13 +70,24 @@ pub async fn send_chat_message(
     message: String,
     session_id: Option<String>,
 ) -> Result<(), String> {
+    let safe_req = validate_safe_id(&request_id)?;
+    let norm_provider = provider.trim().to_ascii_lowercase();
+    if norm_provider != "gemini" && norm_provider != "lm-studio" {
+        return Err("Unsupported provider".to_string());
+    }
+    let safe_model = validate_bounded_text(&model, "model", 1, 256)?;
+    let safe_message = validate_bounded_text(&message, "message", 1, 16_384)?;
+    let safe_session = match session_id {
+        Some(ref s) if !s.trim().is_empty() => Some(validate_safe_id(s)?.to_string()),
+        _ => None,
+    };
     let payload = json!({
-        "provider": provider,
-        "model": model,
-        "message": message,
-        "session_id": session_id,
+        "provider": norm_provider,
+        "model": safe_model,
+        "message": safe_message,
+        "session_id": safe_session,
     });
-    bridge.stream_chat(&app, &request_id, payload).await
+    bridge.stream_chat(&app, safe_req, payload).await
 }
 
 #[tauri::command]
@@ -73,10 +115,22 @@ pub async fn decide_memory_proposal(
         "reject" => "reject",
         _ => return Err("decision must be 'approve' or 'reject'".to_string()),
     };
+    let safe_actor = validate_bounded_text(
+        decided_by.as_deref().unwrap_or("operator"),
+        "decided_by",
+        1,
+        64,
+    )?;
+    let safe_note = validate_bounded_text(
+        decision_note.as_deref().unwrap_or(""),
+        "decision_note",
+        0,
+        512,
+    )?;
     let path = format!("/api/memory/proposals/{safe_id}/{action}");
     let body = json!({
-        "decided_by": decided_by.unwrap_or_else(|| "operator".to_string()),
-        "decision_note": decision_note.unwrap_or_default(),
+        "decided_by": safe_actor,
+        "decision_note": safe_note,
     });
     bridge.request_json(Method::POST, &path, Some(body)).await
 }
@@ -99,9 +153,15 @@ pub async fn approve_and_execute_action(
     approved_by: Option<String>,
 ) -> Result<Value, String> {
     let safe_id = validate_safe_id(&approval_id)?;
+    let safe_actor = validate_bounded_text(
+        approved_by.as_deref().unwrap_or("operator"),
+        "approved_by",
+        1,
+        64,
+    )?;
     let path = format!("/api/actions/{safe_id}/approve-execute");
     let body = json!({
-        "approved_by": approved_by.unwrap_or_else(|| "operator".to_string()),
+        "approved_by": safe_actor,
     });
     bridge
         .request_json_with_timeout(Method::POST, &path, Some(body), 70)
@@ -115,9 +175,15 @@ pub async fn reject_action(
     actor_id: Option<String>,
 ) -> Result<Value, String> {
     let safe_id = validate_safe_id(&approval_id)?;
+    let safe_actor = validate_bounded_text(
+        actor_id.as_deref().unwrap_or("operator"),
+        "actor_id",
+        1,
+        64,
+    )?;
     let path = format!("/api/actions/{safe_id}/reject");
     let body = json!({
-        "actor_id": actor_id.unwrap_or_else(|| "operator".to_string()),
+        "actor_id": safe_actor,
     });
     bridge.request_json(Method::POST, &path, Some(body)).await
 }
@@ -129,9 +195,15 @@ pub async fn cancel_action(
     actor_id: Option<String>,
 ) -> Result<Value, String> {
     let safe_id = validate_safe_id(&approval_id)?;
+    let safe_actor = validate_bounded_text(
+        actor_id.as_deref().unwrap_or("operator"),
+        "actor_id",
+        1,
+        64,
+    )?;
     let path = format!("/api/actions/{safe_id}/cancel");
     let body = json!({
-        "actor_id": actor_id.unwrap_or_else(|| "operator".to_string()),
+        "actor_id": safe_actor,
     });
     bridge.request_json(Method::POST, &path, Some(body)).await
 }
@@ -188,11 +260,12 @@ pub async fn voice_tts_preview(
     bridge: State<'_, Arc<BridgeManager>>,
     text: String,
 ) -> Result<Value, String> {
+    let safe_text = validate_bounded_text(&text, "text", 1, 1000)?;
     bridge
         .request_json(
             Method::POST,
             "/api/voice/tts/preview",
-            Some(json!({ "text": text })),
+            Some(json!({ "text": safe_text })),
         )
         .await
 }
@@ -256,6 +329,7 @@ pub async fn update_settings(
     bridge: State<'_, Arc<BridgeManager>>,
     patch: Value,
 ) -> Result<Value, String> {
+    validate_json_object_size(&patch, "settings patch")?;
     bridge
         .request_json(Method::POST, "/api/settings", Some(patch))
         .await
@@ -305,7 +379,10 @@ pub async fn test_gemini_connection(
     api_key: Option<String>,
 ) -> Result<Value, String> {
     let body = match api_key {
-        Some(k) if !k.trim().is_empty() => json!({ "api_key": k.trim() }),
+        Some(k) if !k.trim().is_empty() => {
+            let safe_key = validate_bounded_text(&k, "api_key", 1, 512)?;
+            json!({ "api_key": safe_key })
+        }
         _ => json!({}),
     };
     bridge
@@ -325,6 +402,7 @@ pub async fn save_homelab_allowlist(
     bridge: State<'_, Arc<BridgeManager>>,
     allowlist: Value,
 ) -> Result<Value, String> {
+    validate_json_object_size(&allowlist, "allowlist")?;
     bridge
         .request_json(Method::POST, "/api/settings/allowlist", Some(allowlist))
         .await
@@ -353,4 +431,29 @@ pub async fn create_desktop_shortcut(
 #[tauri::command]
 pub async fn set_launch_on_startup(enabled: bool) -> Result<Value, String> {
     shortcuts::set_launch_on_startup(enabled)
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_command_input_validation_bounds() {
+        assert_eq!(validate_safe_id("req_123-abc").unwrap(), "req_123-abc");
+        assert!(validate_safe_id("../etc").is_err());
+        assert!(validate_safe_id("").is_err());
+        assert!(validate_safe_id(&"a".repeat(65)).is_err());
+
+        assert_eq!(
+            validate_bounded_text("  hello ", "message", 1, 10).unwrap(),
+            "hello"
+        );
+        assert!(validate_bounded_text("  ", "message", 1, 10).is_err());
+        assert!(validate_bounded_text("abc\0def", "message", 1, 10).is_err());
+        assert!(validate_bounded_text("123456", "message", 1, 5).is_err());
+
+        assert!(validate_json_object_size(&json!({"a": 1}), "patch").is_ok());
+        assert!(validate_json_object_size(&json!([1, 2]), "patch").is_err());
+    }
 }

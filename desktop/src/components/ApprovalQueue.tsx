@@ -1,28 +1,20 @@
-import React, { useState } from "react";
-import type { ActionApproval, MemoryProposal, SafetyState } from "../types";
+import React, { useEffect, useRef, useState } from "react";
+import { RefreshCw, ShieldAlert } from "lucide-react";
+import { approvalStore, useApprovalSelector } from "../stores/approvalStore";
+import { useTelemetrySelector } from "../stores/telemetryStore";
+import { ExpiryCountdown } from "./ExpiryCountdown";
 
-interface ApprovalQueueProps {
-  proposals: MemoryProposal[];
-  actions: ActionApproval[];
-  safety: SafetyState;
-  onRefresh: () => void;
-  onDecideMemory: (proposalId: string, decision: "approve" | "reject", note: string) => void;
-  onApproveExecuteAction: (approvalId: string) => void;
-  onRejectAction: (approvalId: string) => void;
-  onCancelAction: (approvalId: string, actorId: string) => void;
-}
-
-export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
-  proposals,
-  actions,
-  safety,
-  onRefresh,
-  onDecideMemory,
-  onApproveExecuteAction,
-  onRejectAction,
-  onCancelAction
-}) => {
+export const ApprovalQueue: React.FC = React.memo(() => {
+  const proposals = useApprovalSelector((s) => s.proposals);
+  const actions = useApprovalSelector((s) => s.actions);
+  const safety = useTelemetrySelector((s) => s.safety);
   const [notes, setNotes] = useState<Record<string, string>>({});
+  const headingRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    // Explicitly focus neutral header container rather than any Approve button.
+    headingRef.current?.focus();
+  }, []);
 
   const executionBlockedReason = safety.kill_switch
     ? "Kill-switch is active"
@@ -33,17 +25,27 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
         : null;
 
   return (
-    <section aria-label="Approval Queue">
-      <div className="card chat-toolbar">
+    <section aria-label="Approval Queue" data-testid="approval-queue">
+      <div
+        ref={headingRef}
+        tabIndex={-1}
+        className="card chat-toolbar"
+        data-testid="approval-queue-header"
+      >
         <div>
           <strong>Approval Queue</strong>
           <span className="muted-note">
             {" "}
-            — Human operator review required before any memory commit or controlled action.
+            — Explicit human operator review required before any memory commit or action.
           </span>
         </div>
-        <button type="button" className="btn" onClick={onRefresh}>
-          Refresh Queue
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void approvalStore.refreshQueue()}
+        >
+          <RefreshCw size={12} aria-hidden="true" />
+          <span>Refresh Queue</span>
         </button>
       </div>
 
@@ -53,19 +55,23 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
           <p className="muted-note">No pending memory proposals.</p>
         ) : (
           proposals.map((p) => (
-            <div key={p.proposal_id} className="card" data-testid={`memory-proposal-${p.proposal_id}`}>
+            <div
+              key={p.proposal_id}
+              className="approval-card"
+              data-testid={`memory-proposal-${p.proposal_id}`}
+            >
               <div className="safety-left">
                 <span className="badge badge-simulated">{p.operation}</span>
                 <code>{p.namespace}</code>
                 <strong>{p.key}</strong>
-                <span className="muted-note">({p.proposal_id})</span>
+                <span className="muted-note mono">({p.proposal_id})</span>
               </div>
               <p className="muted-note">
                 Source: <code>{p.source}</code> | Reason: {p.reason || "none"} | Proposed:{" "}
                 <code>{p.proposed_at}</code>
               </p>
 
-              <div className="diff-grid">
+              <div className="approval-diff-grid">
                 <div>
                   <div className="muted-note">Current Value</div>
                   <pre className="code-block">{p.current_value ?? "(none — new record)"}</pre>
@@ -90,17 +96,30 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                 />
                 <button
                   type="button"
-                  className="btn btn-success"
-                  onClick={() => onDecideMemory(p.proposal_id, "approve", notes[p.proposal_id] ?? "")}
+                  className="btn btn-danger"
+                  onClick={() =>
+                    void approvalStore.decideMemory(
+                      p.proposal_id,
+                      "reject",
+                      notes[p.proposal_id] ?? ""
+                    )
+                  }
                 >
-                  Approve Write
+                  Reject
                 </button>
                 <button
                   type="button"
-                  className="btn btn-danger"
-                  onClick={() => onDecideMemory(p.proposal_id, "reject", notes[p.proposal_id] ?? "")}
+                  className="btn btn-success"
+                  disabled={safety.kill_switch}
+                  onClick={() =>
+                    void approvalStore.decideMemory(
+                      p.proposal_id,
+                      "approve",
+                      notes[p.proposal_id] ?? ""
+                    )
+                  }
                 >
-                  Reject
+                  Approve Write
                 </button>
               </div>
             </div>
@@ -112,8 +131,8 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
         <h2>Controlled Action Previews ({actions.length})</h2>
         {executionBlockedReason ? (
           <div className="error-banner" data-testid="actions-locked-banner">
-            Action execution locked: {executionBlockedReason}. Use the Safety Bar above to unlock
-            only when ready.
+            <ShieldAlert size={14} aria-hidden="true" /> Action execution locked:{" "}
+            {executionBlockedReason}. Unlock in the Telemetry Header only when ready.
           </div>
         ) : null}
 
@@ -121,58 +140,87 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
           <p className="muted-note">No controlled action requests recorded.</p>
         ) : (
           actions.map((a) => {
-            const canApproveExecute = a.status === "pending" && !a.is_expired;
-            const canDismiss =
-              (a.status === "pending" || a.status === "approved") && !a.is_expired;
+            const parsedExpiry = Date.parse(a.expires_at);
+            const clockExpired = Number.isFinite(parsedExpiry) && parsedExpiry <= Date.now();
+            const expired = a.is_expired || clockExpired;
+            const canApproveOnce = a.status === "pending" && !expired;
+            const canDismiss = (a.status === "pending" || a.status === "approved") && !expired;
             return (
-              <div key={a.approval_id} className="card" data-testid={`action-approval-${a.approval_id}`}>
-                <div className="safety-left">
-                  <span
-                    className={`badge ${
-                      a.status === "consumed"
-                        ? "badge-live"
-                        : a.status === "pending"
-                          ? "badge-stale"
-                          : "badge-unavailable"
-                    }`}
-                  >
-                    {a.status}
-                  </span>
-                  <code>{a.action_name}</code>
-                  <span className="muted-note">({a.approval_id})</span>
+              <div
+                key={a.approval_id}
+                className={`approval-card ${expired ? "expired" : ""}`}
+                data-testid={`action-approval-${a.approval_id}`}
+              >
+                <div className="chat-toolbar">
+                  <div className="safety-left">
+                    <span
+                      className={`badge ${
+                        a.status === "consumed"
+                          ? "badge-live"
+                          : a.status === "pending"
+                            ? "badge-stale"
+                            : "badge-unavailable"
+                      }`}
+                    >
+                      {a.status}
+                    </span>
+                    <code>{a.action_name}</code>
+                    <span className="muted-note mono">({a.approval_id})</span>
+                  </div>
+                  <ExpiryCountdown expiresAt={a.expires_at} isExpired={a.is_expired} />
                 </div>
-                <p className="muted-note">
-                  Actor: <code>{a.actor_id}</code> | Digest: <code>{a.args_hash.slice(0, 16)}...</code>{" "}
-                  | Expires: <code>{a.expires_at}</code>
-                </p>
-                <pre className="code-block">{JSON.stringify(a.args, null, 2)}</pre>
+
+                <div className="approval-diff-grid">
+                  <div>
+                    <div className="muted-note">Execution Envelope</div>
+                    <pre className="code-block">
+                      {JSON.stringify(
+                        {
+                          actor_id: a.actor_id,
+                          args_hash: a.args_hash,
+                          created_at: a.created_at,
+                          expires_at: a.expires_at
+                        },
+                        null,
+                        2
+                      )}
+                    </pre>
+                  </div>
+                  <div>
+                    <div className="muted-note">Arguments Preview</div>
+                    <pre className="code-block">{JSON.stringify(a.args, null, 2)}</pre>
+                  </div>
+                </div>
 
                 {canDismiss ? (
                   <div className="action-row">
-                    {canApproveExecute ? (
-                      <button
-                        type="button"
-                        className="btn btn-success"
-                        disabled={Boolean(executionBlockedReason)}
-                        onClick={() => onApproveExecuteAction(a.approval_id)}
-                      >
-                        Approve &amp; Execute
-                      </button>
-                    ) : null}
                     <button
                       type="button"
                       className="btn btn-danger"
-                      onClick={() => onRejectAction(a.approval_id)}
+                      onClick={() => void approvalStore.rejectAction(a.approval_id)}
+                      data-testid={`reject-action-${a.approval_id}`}
                     >
                       Reject
                     </button>
                     <button
                       type="button"
                       className="btn"
-                      onClick={() => onCancelAction(a.approval_id, a.actor_id)}
+                      onClick={() => void approvalStore.cancelAction(a.approval_id, a.actor_id)}
+                      data-testid={`cancel-action-${a.approval_id}`}
                     >
                       Cancel
                     </button>
+                    {canApproveOnce ? (
+                      <button
+                        type="button"
+                        className="btn btn-success"
+                        disabled={Boolean(executionBlockedReason) || expired}
+                        onClick={() => void approvalStore.approveAndExecuteAction(a.approval_id)}
+                        data-testid={`approve-action-${a.approval_id}`}
+                      >
+                        Approve Once
+                      </button>
+                    ) : null}
                   </div>
                 ) : null}
               </div>
@@ -182,4 +230,6 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
       </div>
     </section>
   );
-};
+});
+
+ApprovalQueue.displayName = "ApprovalQueue";

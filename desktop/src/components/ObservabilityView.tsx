@@ -1,18 +1,26 @@
 import React, { useState } from "react";
-import type { BridgeStatus } from "../types";
+import { RefreshCw } from "lucide-react";
+import { telemetryStore, useTelemetrySelector } from "../stores/telemetryStore";
 
-interface ObservabilityViewProps {
-  status: BridgeStatus | null;
-  onRefresh: () => void;
-}
-
-export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ status, onRefresh }) => {
+export const ObservabilityView: React.FC = React.memo(() => {
+  const status = useTelemetrySelector((s) => s.status);
   const [auditFilter, setAuditFilter] = useState("");
 
   if (!status) {
     return (
-      <section className="card">
-        <p className="muted-note">Waiting for bridge status telemetry...</p>
+      <section className="card unavailable-card" data-testid="observability-unavailable">
+        <span>
+          <span className="badge badge-unavailable">UNAVAILABLE</span> Bridge telemetry not yet
+          available.
+        </span>
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void telemetryStore.refreshStatus()}
+        >
+          <RefreshCw size={12} aria-hidden="true" />
+          <span>Retry</span>
+        </button>
       </section>
     );
   }
@@ -28,7 +36,7 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ status, on
   });
 
   return (
-    <section aria-label="Observability Dashboard">
+    <section aria-label="Observability Dashboard" data-testid="observability-view">
       <div className="card chat-toolbar">
         <div>
           <strong>Bridge Telemetry</strong>{" "}
@@ -36,8 +44,13 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ status, on
             Mode: <code>{status.mode}</code> | Observed: <code>{status.observed_at}</code>
           </span>
         </div>
-        <button type="button" className="btn" onClick={onRefresh}>
-          Refresh Telemetry
+        <button
+          type="button"
+          className="btn btn-sm"
+          onClick={() => void telemetryStore.refreshStatus()}
+        >
+          <RefreshCw size={12} aria-hidden="true" />
+          <span>Refresh Telemetry</span>
         </button>
       </div>
 
@@ -57,17 +70,34 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ status, on
           <tbody>
             {status.adapters.map((a) => (
               <tr key={a.service_id}>
-                <td><code>{a.service_id}</code></td>
+                <td>
+                  <code>{a.service_id}</code>
+                </td>
                 <td>
                   <span className={`badge badge-${a.indicator}`}>{a.indicator}</span>
                 </td>
                 <td>{a.status}</td>
-                <td>{a.latency_ms} ms</td>
+                <td className="mono">{a.latency_ms} ms</td>
                 <td>
                   {a.loaded_count} / {a.total_models}{" "}
                   {a.loaded_models.length ? `(${a.loaded_models.join(", ")})` : ""}
                 </td>
-                <td>{a.last_error || "none"}</td>
+                <td>
+                  {a.indicator === "unavailable" || a.last_error ? (
+                    <span className="safety-left">
+                      <span>{a.last_error || "unavailable"}</span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => void telemetryStore.refreshStatus()}
+                      >
+                        Retry
+                      </button>
+                    </span>
+                  ) : (
+                    "none"
+                  )}
+                </td>
               </tr>
             ))}
           </tbody>
@@ -87,7 +117,9 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ status, on
           <tbody>
             {status.tool_permissions.map((p) => (
               <tr key={p.tool}>
-                <td><code>{p.tool}</code></td>
+                <td>
+                  <code>{p.tool}</code>
+                </td>
                 <td>{p.scope}</td>
                 <td>
                   <span className={`badge ${p.enabled ? "badge-live" : "badge-unavailable"}`}>
@@ -123,8 +155,12 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ status, on
           <tbody>
             {filteredEvents.map((ev, idx) => (
               <tr key={`${ev.timestamp}-${idx}`}>
-                <td><code>{ev.timestamp}</code></td>
-                <td><code>{ev.event_type}</code></td>
+                <td>
+                  <code>{ev.timestamp}</code>
+                </td>
+                <td>
+                  <code>{ev.event_type}</code>
+                </td>
                 <td>{ev.outcome}</td>
                 <td>{ev.actor}</td>
               </tr>
@@ -134,4 +170,6 @@ export const ObservabilityView: React.FC<ObservabilityViewProps> = ({ status, on
       </div>
     </section>
   );
-};
+});
+
+ObservabilityView.displayName = "ObservabilityView";

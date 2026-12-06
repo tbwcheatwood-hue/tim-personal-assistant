@@ -354,3 +354,12 @@ async def test_stt_transcribe_uses_in_memory_bytesio(
     assert received_types == [io.BytesIO]
     assert res["text"] == "hello offline"
     assert res["status"] == "ok"
+
+
+
+def test_detect_tts_engine_honors_preferred_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bridge.voice.tts import detect_tts_engine
+
+    monkeypatch.setattr("bridge.voice.tts.shutil.which", lambda name: "/usr/bin/spd-say")
+    assert detect_tts_engine(None, preferred_engine="spd-say") == "spd-say"
+    assert detect_tts_engine(None, preferred_engine="piper") == "unavailable"

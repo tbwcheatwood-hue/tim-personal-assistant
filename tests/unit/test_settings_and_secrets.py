@@ -83,6 +83,7 @@ def test_runtime_secret_override_and_redacted_api(
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
     monkeypatch.delenv("TEMU_BORG_API_KEY", raising=False)
+    monkeypatch.setattr("bridge.orchestrator.secrets.keyring.get_password", lambda *a, **k: None)
 
     with pytest.raises(ValueError, match="Unsupported runtime secret"):
         set_runtime_secret("arbitrary_secret", "abc")

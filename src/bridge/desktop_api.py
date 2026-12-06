@@ -277,6 +277,17 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
             body = await _read_bounded_json(request)
             decided_by = str(body.get("decided_by", "operator"))
             decision_note = str(body.get("decision_note", ""))
+            if ctx.effective_config().kill_switch:
+                audit.record(
+                    "desktop.memory.approve",
+                    outcome="denied_kill_switch",
+                    actor=decided_by,
+                    details={"proposal_id": proposal_id},
+                )
+                return _json_response(
+                    {"error": "Kill switch is active; memory writes are halted"},
+                    status_code=403,
+                )
             res = ctx.memory.approve_proposal(
                 proposal_id, decided_by=decided_by, decision_note=decision_note
             )

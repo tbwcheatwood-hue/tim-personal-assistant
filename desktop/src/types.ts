@@ -118,6 +118,10 @@ export interface ChatToolTrace {
   arguments: Record<string, unknown>;
   result?: Record<string, unknown>;
   untrusted_data?: boolean;
+  started_at_ms?: number;
+  latency_ms?: number;
+  adapter?: string;
+  status_indicator?: "live" | "stale" | "simulated" | "unavailable";
 }
 
 export interface ChatMessage {

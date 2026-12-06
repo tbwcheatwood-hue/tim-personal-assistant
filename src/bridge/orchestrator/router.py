@@ -9,7 +9,7 @@ from typing import Any
 
 from bridge.actions import ControlledActionController
 from bridge.adapters.registry import AdapterRegistry
-from bridge.audit import redact_text
+from bridge.audit import get_audit_logger, redact_text
 from bridge.memory import MemoryService
 from bridge.orchestrator.gemini_provider import (
     DEFAULT_GEMINI_MODEL,
@@ -144,6 +144,18 @@ class OrchestratorRouter:
         session_id: str | None = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Validate input and stream assistant events for the selected provider."""
+        if self._safety_state.apply_to(self._base_config).kill_switch:
+            get_audit_logger().record(
+                "orchestrator.chat",
+                outcome="denied_kill_switch",
+                actor="operator",
+            )
+            yield {
+                "type": "error",
+                "error": "Kill switch is active; assistant execution is halted",
+            }
+            return
+
         norm_provider = (provider or "").strip().lower()
         if norm_provider not in {"gemini", "lm-studio"}:
             yield {

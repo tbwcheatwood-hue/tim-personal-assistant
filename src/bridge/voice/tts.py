@@ -36,12 +36,24 @@ def validate_tts_text(text: Any) -> str:
     return cleaned
 
 
-def detect_tts_engine(piper_model_path: Path | None = None) -> str:
-    """Detect available local TTS engine without assuming external models exist."""
+def detect_tts_engine(
+    piper_model_path: Path | None = None,
+    *,
+    preferred_engine: str = "auto",
+) -> str:
+    """Detect available local TTS engine honoring preferred_engine ('auto'|'piper'|'spd-say')."""
+    pref = (preferred_engine or "auto").strip().lower()
     has_piper = importlib.util.find_spec("piper_tts") is not None
-    if has_piper and piper_model_path is not None and Path(piper_model_path).is_file():
+    piper_ready = has_piper and piper_model_path is not None and Path(piper_model_path).is_file()
+    spd_ready = bool(shutil.which("spd-say"))
+
+    if pref == "piper":
+        return "piper" if piper_ready else "unavailable"
+    if pref == "spd-say":
+        return "spd-say" if spd_ready else "unavailable"
+    if piper_ready:
         return "piper"
-    if shutil.which("spd-say"):
+    if spd_ready:
         return "spd-say"
     return "unavailable"
 
@@ -72,7 +84,10 @@ class TTSService:
         engine = (
             "simulated"
             if self._config.mode == "simulated"
-            else detect_tts_engine(self._config.piper_model_path)
+            else detect_tts_engine(
+                self._config.piper_model_path,
+                preferred_engine=self._config.tts_engine,
+            )
         )
         entry = {
             "preview_id": preview_id,
@@ -152,7 +167,10 @@ class TTSService:
                 "error": None,
             }
 
-        engine = detect_tts_engine(self._config.piper_model_path)
+        engine = detect_tts_engine(
+            self._config.piper_model_path,
+            preferred_engine=self._config.tts_engine,
+        )
         if engine == "piper":
             wav_bytes = await asyncio.to_thread(self._synthesize_piper_wav, cleaned)
             play_res = await self._player.play_wav(wav_bytes)

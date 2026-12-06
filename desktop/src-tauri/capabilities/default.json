@@ -1,7 +1,15 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Minimal Tauri v2 capability for Tim Personal Assistant (IPC commands only)",
+  "description": "Default capability for the main desktop window with scoped window chrome controls",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-set-decorations",
+    "core:window:allow-is-maximized"
+  ]
 }

@@ -165,7 +165,27 @@ def main() -> int:
     tauri_conf = REPO_ROOT / "desktop" / "src-tauri" / "tauri.conf.json"
     if tauri_conf.is_file():
         conf_data = json.loads(tauri_conf.read_text(encoding="utf-8"))
-        csp = str(conf_data.get("app", {}).get("security", {}).get("csp", ""))
+        app_cfg = conf_data.get("app", {})
+        sec_cfg = app_cfg.get("security", {})
+        csp = str(sec_cfg.get("csp", ""))
+        if app_cfg.get("withGlobalTauri") is True:
+            findings.append(
+                {
+                    "id": "AUD-TAURI-GLOBAL",
+                    "severity": "high",
+                    "file": "desktop/src-tauri/tauri.conf.json",
+                    "detail": "Tauri withGlobalTauri must remain false",
+                }
+            )
+        if sec_cfg.get("dangerousDisableAssetCspModification") is True:
+            findings.append(
+                {
+                    "id": "AUD-TAURI-CSP-BYPASS",
+                    "severity": "high",
+                    "file": "desktop/src-tauri/tauri.conf.json",
+                    "detail": "dangerousDisableAssetCspModification must remain false",
+                }
+            )
         if "connect-src 'none'" not in csp or "object-src 'none'" not in csp:
             findings.append(
                 {

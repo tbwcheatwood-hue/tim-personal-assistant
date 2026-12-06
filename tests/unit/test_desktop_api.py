@@ -237,3 +237,24 @@ def test_desktop_api_voice_consent_and_shared_tts_preview(tmp_path: Path) -> Non
     assert exec_res.status_code == 200
     assert exec_res.json()["speech"]["status"] == "muted"
     assert exec_res.json()["speech"]["played"] is False
+
+
+
+def test_desktop_api_kill_switch_blocks_memory_approval(tmp_path: Path) -> None:
+    client, ctx, headers = _make_client(tmp_path)
+    prop = ctx.memory.propose(
+        namespace="proj",
+        operation="create",
+        key="host",
+        value="localhost",
+        source="assistant",
+        reason="test",
+    )
+    client.post("/api/safety", headers=headers, json={"kill_switch": True, "actor": "tim"})
+    res = client.post(
+        f"/api/memory/proposals/{prop['proposal_id']}/approve",
+        headers=headers,
+        json={"decided_by": "tim", "decision_note": "blocked"},
+    )
+    assert res.status_code == 403
+    assert ctx.memory.search("proj", "host")["count"] == 0

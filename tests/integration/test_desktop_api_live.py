@@ -103,6 +103,9 @@ def test_live_desktop_api_subprocess_health_models_and_shutdown(tmp_path: Path) 
 @pytest.mark.asyncio
 async def test_live_gemini_api_tool_call_when_key_configured(tmp_path: Path) -> None:
     """Live Gemini API verification (explicitly skipped when GEMINI_API_KEY is unset)."""
+    env_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+    if not env_key:
+        pytest.skip("GEMINI_API_KEY / GOOGLE_API_KEY not configured in session")
     key, _ = get_gemini_api_key()
     if not key:
         pytest.skip("GEMINI_API_KEY / GOOGLE_API_KEY not configured in session")

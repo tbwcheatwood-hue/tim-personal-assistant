@@ -1,0 +1,274 @@
+:root,
+:root[data-theme="lavender-olive-copper"] {
+  --bg-canvas: #0B0C0E;
+  --bg-elevated: #14161A;
+  --bg-surface: #1B1E24;
+  --bg-surface-hover: #232730;
+  --bg-inset: #07080A;
+
+  --border-subtle: #272B35;
+  --border-strong: #3C4252;
+
+  --text-primary: #F3F4F8;
+  --text-secondary: #B4BBC9;
+  --text-muted: #7F8798;
+  --text-inverse: #0B0C0E;
+
+  --accent-primary: #B8A1E3;
+  --accent-primary-bg: rgba(184, 161, 227, 0.16);
+  --accent-secondary: #7D8E5A;
+  --accent-secondary-bg: rgba(125, 142, 90, 0.18);
+  --accent-highlight: #C87D55;
+  --accent-highlight-bg: rgba(200, 125, 85, 0.18);
+
+  --focus-ring: #C87D55;
+
+  --status-live: #7D8E5A;
+  --status-live-text: #C8DF98;
+  --status-live-bg: rgba(125, 142, 90, 0.22);
+
+  --status-stale: #D49B4B;
+  --status-stale-text: #F7CA82;
+  --status-stale-bg: rgba(212, 155, 75, 0.2);
+
+  --status-simulated: #B8A1E3;
+  --status-simulated-text: #DFD2F7;
+  --status-simulated-bg: rgba(184, 161, 227, 0.2);
+
+  --status-unavailable: #D9534F;
+  --status-unavailable-text: #FFB3AF;
+  --status-unavailable-bg: rgba(217, 83, 79, 0.22);
+
+  --switch-track-off: #101216;
+  --switch-track-on: #7D8E5A;
+  --switch-track-accent: #B8A1E3;
+  --switch-track-danger: #D9534F;
+  --switch-thumb: #F3F4F8;
+  --switch-detent: rgba(255, 255, 255, 0.14);
+
+  --code-kw: #B8A1E3;
+  --code-str: #A8C479;
+  --code-num: #E2A378;
+  --code-comment: #6E7688;
+  --code-fn: #D9C9F5;
+  --code-attr: #C87D55;
+  --code-add: #9ED17B;
+  --code-del: #F28B82;
+
+  color-scheme: dark;
+}
+
+:root[data-theme="copper-slate"] {
+  --bg-canvas: #0C1015;
+  --bg-elevated: #141B23;
+  --bg-surface: #1C2530;
+  --bg-surface-hover: #253140;
+  --bg-inset: #080B0F;
+
+  --border-subtle: #283443;
+  --border-strong: #3E5066;
+
+  --text-primary: #F1F4F7;
+  --text-secondary: #B1BECC;
+  --text-muted: #7C8D9F;
+  --text-inverse: #0C1015;
+
+  --accent-primary: #D4845A;
+  --accent-primary-bg: rgba(212, 132, 90, 0.18);
+  --accent-secondary: #5AA6A0;
+  --accent-secondary-bg: rgba(90, 166, 160, 0.18);
+  --accent-highlight: #D4A559;
+  --accent-highlight-bg: rgba(212, 165, 89, 0.2);
+
+  --focus-ring: #D4845A;
+
+  --status-live: #5AA6A0;
+  --status-live-text: #9CE0DA;
+  --status-live-bg: rgba(90, 166, 160, 0.2);
+
+  --status-stale: #D4A559;
+  --status-stale-text: #F7D494;
+  --status-stale-bg: rgba(212, 165, 89, 0.2);
+
+  --status-simulated: #7EA8D8;
+  --status-simulated-text: #C2DCF8;
+  --status-simulated-bg: rgba(126, 168, 216, 0.2);
+
+  --status-unavailable: #DF6257;
+  --status-unavailable-text: #FFB8B1;
+  --status-unavailable-bg: rgba(223, 98, 87, 0.22);
+
+  --switch-track-off: #0E1319;
+  --switch-track-on: #5AA6A0;
+  --switch-track-accent: #D4845A;
+  --switch-track-danger: #DF6257;
+  --switch-thumb: #F1F4F7;
+  --switch-detent: rgba(255, 255, 255, 0.16);
+
+  --code-kw: #D4845A;
+  --code-str: #84CFC8;
+  --code-num: #E2B86B;
+  --code-comment: #6D7F92;
+  --code-fn: #F0AE89;
+  --code-attr: #5AA6A0;
+  --code-add: #84CFC8;
+  --code-del: #F28B82;
+
+  color-scheme: dark;
+}
+
+:root[data-theme="high-contrast-mono"] {
+  --bg-canvas: #000000;
+  --bg-elevated: #0A0A0A;
+  --bg-surface: #141414;
+  --bg-surface-hover: #222222;
+  --bg-inset: #000000;
+
+  --border-subtle: #4A4A4A;
+  --border-strong: #FFFFFF;
+
+  --text-primary: #FFFFFF;
+  --text-secondary: #E5E5E5;
+  --text-muted: #B0B0B0;
+  --text-inverse: #000000;
+
+  --accent-primary: #FFFFFF;
+  --accent-primary-bg: rgba(255, 255, 255, 0.14);
+  --accent-secondary: #00FF7F;
+  --accent-secondary-bg: rgba(0, 255, 127, 0.16);
+  --accent-highlight: #FFD60A;
+  --accent-highlight-bg: rgba(255, 214, 10, 0.18);
+
+  --focus-ring: #FFD60A;
+
+  --status-live: #00FF7F;
+  --status-live-text: #00FF7F;
+  --status-live-bg: rgba(0, 255, 127, 0.16);
+
+  --status-stale: #FFD60A;
+  --status-stale-text: #FFD60A;
+  --status-stale-bg: rgba(255, 214, 10, 0.16);
+
+  --status-simulated: #5CE1E6;
+  --status-simulated-text: #5CE1E6;
+  --status-simulated-bg: rgba(92, 225, 230, 0.16);
+
+  --status-unavailable: #FF3B30;
+  --status-unavailable-text: #FF6961;
+  --status-unavailable-bg: rgba(255, 59, 48, 0.22);
+
+  --switch-track-off: #000000;
+  --switch-track-on: #00A854;
+  --switch-track-accent: #FFFFFF;
+  --switch-track-danger: #FF3B30;
+  --switch-thumb: #FFFFFF;
+  --switch-detent: rgba(255, 255, 255, 0.35);
+
+  --code-kw: #FFFFFF;
+  --code-str: #00FF7F;
+  --code-num: #FFD60A;
+  --code-comment: #9A9A9A;
+  --code-fn: #5CE1E6;
+  --code-attr: #FFD60A;
+  --code-add: #00FF7F;
+  --code-del: #FF6961;
+
+  color-scheme: dark;
+}
+
+:root {
+  --font-sans: "Inter", "Space Grotesk", "Cantarell", "Segoe UI", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", "Cascadia Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --control-min-h: 2rem;
+  --switch-w: 2.5rem;
+  --switch-h: 1.35rem;
+  --switch-thumb-size: 1rem;
+  --rail-min: 170px;
+  --inspector-min: 260px;
+
+  font-size: 16px;
+}
+
+:root[data-scale="90"] {
+  font-size: 14.4px;
+  --control-min-h: 1.85rem;
+  --switch-w: 2.3rem;
+  --switch-h: 1.25rem;
+  --switch-thumb-size: 0.92rem;
+}
+
+:root[data-scale="100"] {
+  font-size: 16px;
+}
+
+:root[data-scale="115"] {
+  font-size: 18.4px;
+  --control-min-h: 2.2rem;
+  --switch-w: 2.75rem;
+  --switch-h: 1.48rem;
+  --switch-thumb-size: 1.1rem;
+}
+
+:root[data-scale="130"] {
+  font-size: 20.8px;
+  --control-min-h: 2.4rem;
+  --switch-w: 3rem;
+  --switch-h: 1.6rem;
+  --switch-thumb-size: 1.2rem;
+}
+
+/* Class-based Highlight.js tokens (strictly CSP style-src 'self' safe) */
+.hljs {
+  color: var(--text-primary);
+  background: transparent;
+}
+
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-subst {
+  color: var(--code-kw);
+  font-weight: 600;
+}
+
+.hljs-string,
+.hljs-doctag,
+.hljs-regexp {
+  color: var(--code-str);
+}
+
+.hljs-number,
+.hljs-literal,
+.hljs-symbol,
+.hljs-bullet {
+  color: var(--code-num);
+}
+
+.hljs-comment,
+.hljs-quote {
+  color: var(--code-comment);
+  font-style: italic;
+}
+
+.hljs-title,
+.hljs-section,
+.hljs-built_in {
+  color: var(--code-fn);
+}
+
+.hljs-attr,
+.hljs-attribute,
+.hljs-variable,
+.hljs-template-variable,
+.hljs-type,
+.hljs-meta {
+  color: var(--code-attr);
+}
+
+.hljs-addition {
+  color: var(--code-add);
+}
+
+.hljs-deletion {
+  color: var(--code-del);
+}

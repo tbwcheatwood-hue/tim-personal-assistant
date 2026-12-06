@@ -2,6 +2,11 @@ import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { bridgeApi } from "../api";
+import { approvalStore } from "../stores/approvalStore";
+import { chatStore } from "../stores/chatStore";
+import { layoutStore } from "../stores/layoutStore";
+import { settingsStore } from "../stores/settingsStore";
+import { telemetryStore } from "../stores/telemetryStore";
 import type { ChatStreamEvent } from "../types";
 
 const mocks = vi.hoisted(() => {
@@ -93,6 +98,12 @@ vi.mock("../api", () => ({
 describe("Tim Personal Assistant Desktop UI", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.localStorage.clear();
+    layoutStore.reset();
+    telemetryStore.reset();
+    chatStore.reset();
+    approvalStore.reset();
+    settingsStore.reset();
     mocks.getSafetyState.mockResolvedValue({
       read_only_mode: true,
       actions_enabled: false,
@@ -422,7 +433,7 @@ describe("Tim Personal Assistant Desktop UI", () => {
     expect(card).toHaveTextContent("approved");
     expect(card).toHaveTextContent("Reject");
     expect(card).toHaveTextContent("Cancel");
-    expect(card).not.toHaveTextContent("Approve & Execute");
+    expect(card).not.toHaveTextContent("Approve Once");
 
     unmount();
     resolveDelayed(unlistenSpy);
