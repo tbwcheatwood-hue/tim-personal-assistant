@@ -97,4 +97,21 @@ def create_default_registry(*, disabled: set[str] | None = None) -> AdapterRegis
             )
         except ModuleNotFoundError:
             pass
+    if "homelab" not in disabled_ids:
+        try:
+            mod = importlib.import_module("bridge.adapters.homelab")
+            registry.register(
+                AdapterEntry(
+                    service_id="homelab",
+                    metadata=dict(mod.ADAPTER_METADATA),
+                    factory=mod.HomelabAdapter,
+                    tool_names=(
+                        "homelab_host_metrics",
+                        "homelab_service_status",
+                        "homelab_node_status",
+                    ),
+                )
+            )
+        except ModuleNotFoundError:
+            pass
     return registry

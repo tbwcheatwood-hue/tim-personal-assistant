@@ -57,6 +57,45 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "homelab_host_metrics",
+        "description": (
+            "Return read-only local host CPU, memory, disk, temperature, and GPU telemetry."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "homelab_service_status",
+        "description": "Check read-only status of one operator-allowlisted local service.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "service_name": {
+                    "type": "string",
+                    "description": "Allowlisted service name from homelab config.",
+                }
+            },
+            "required": ["service_name"],
+        },
+    },
+    {
+        "name": "homelab_node_status",
+        "description": "Check read-only status of one operator-allowlisted LAN/Tailscale node.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "node_id": {
+                    "type": "string",
+                    "description": "Allowlisted node ID from homelab config.",
+                }
+            },
+            "required": ["node_id"],
+        },
+    },
+    {
         "name": "memory_search",
         "description": (
             "Search approved shared memory records within one project namespace "
@@ -130,15 +169,19 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
     {
         "name": "action_preview",
         "description": (
-            "Queue a side-effect-free controlled action preview for human approval. "
-            "Never executes an action or mints an approval token."
+            "Queue a side-effect-free controlled action preview for human approval "
+            "(bounded_text_preview, homelab_restart_service, or "
+            "homelab_run_maintenance_script). Never executes or mints an approval token."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action_name": {
                     "type": "string",
-                    "description": "Allowlisted action name (e.g. 'bounded_text_preview').",
+                    "description": (
+                        "Allowlisted action name: bounded_text_preview, "
+                        "homelab_restart_service, or homelab_run_maintenance_script."
+                    ),
                 },
                 "args": {
                     "type": "object",
@@ -262,6 +305,36 @@ class BridgeToolExecutor:
                 else:
                     adapter = self._registry.create_adapter("lm-studio", config)
                     result = await adapter.get_model_inventory()
+            elif name == "homelab_host_metrics":
+                if not self._registry.has("homelab"):
+                    result = {
+                        "service_id": "homelab",
+                        "status": "rejected",
+                        "error": "Homelab adapter is not registered",
+                    }
+                else:
+                    adapter = self._registry.create_adapter("homelab", config)
+                    result = await adapter.get_host_metrics()
+            elif name == "homelab_service_status":
+                if not self._registry.has("homelab"):
+                    result = {
+                        "service_id": "homelab",
+                        "status": "rejected",
+                        "error": "Homelab adapter is not registered",
+                    }
+                else:
+                    adapter = self._registry.create_adapter("homelab", config)
+                    result = await adapter.get_service_status(str(args.get("service_name", "")))
+            elif name == "homelab_node_status":
+                if not self._registry.has("homelab"):
+                    result = {
+                        "service_id": "homelab",
+                        "status": "rejected",
+                        "error": "Homelab adapter is not registered",
+                    }
+                else:
+                    adapter = self._registry.create_adapter("homelab", config)
+                    result = await adapter.get_node_status(str(args.get("node_id", "")))
             elif name == "memory_search":
                 raw_limit = args.get("limit", 10)
                 if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):

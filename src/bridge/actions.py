@@ -5,22 +5,27 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 import re
 import secrets
+import shutil
 import sqlite3
+import subprocess  # nosec B404
 import uuid
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any
 
-from bridge.audit import get_audit_logger
-from bridge.policy import BridgeConfig, PolicyViolationError
+from bridge.audit import get_audit_logger, redact_text
+from bridge.policy import BridgeConfig, PolicyViolationError, validate_service_id
 from bridge.policy_patterns import contains_secret_like_material
 
 LABEL_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 IDEMPOTENCY_RE = re.compile(r"^[a-zA-Z0-9._:-]{4,64}$")
 MAX_PREVIEW_TEXT_LEN = 256
+MAX_ACTION_OUTPUT_CHARS = 4096
 DEFAULT_QUOTA_PER_HOUR = 20
 
 _ACTION_SCHEMA = """
@@ -80,10 +85,46 @@ def _validate_preview_args(args: dict[str, Any]) -> dict[str, str]:
     return {"text": text, "label": label}
 
 
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(65536):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _load_homelab_allowlist_or_deny(path: Path | None, *, for_execution: bool) -> Any:
+    try:
+        from bridge.adapters.homelab import load_homelab_allowlist
+    except ModuleNotFoundError as exc:
+        err = "Homelab adapter is not installed"
+        raise ActionDeniedError(err) if for_execution else PolicyViolationError(err) from exc
+    return load_homelab_allowlist(path)
+
+
+def _run_fixed_argv(argv: list[str], timeout_seconds: float) -> tuple[int, str, str]:
+    # shell=False on allowlisted unit or SHA-256-verified path
+    proc = subprocess.run(  # nosec B603
+        argv,
+        shell=False,
+        capture_output=True,
+        text=True,
+        timeout=timeout_seconds,
+        check=False,
+    )
+    return proc.returncode, proc.stdout, proc.stderr
+
+
 class ControlledActionController:
     """Server-enforced preview, argument-bound approval, quota, and idempotency controller."""
 
-    SUPPORTED_ACTIONS = frozenset({"bounded_text_preview"})
+    SUPPORTED_ACTIONS = frozenset(
+        {
+            "bounded_text_preview",
+            "homelab_restart_service",
+            "homelab_run_maintenance_script",
+        }
+    )
 
     def __init__(
         self,
@@ -92,18 +133,92 @@ class ControlledActionController:
         config: BridgeConfig | None = None,
         hmac_secret: bytes | None = None,
         quota_per_hour: int = DEFAULT_QUOTA_PER_HOUR,
+        command_runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._config = config or BridgeConfig()
         self._secret = hmac_secret or secrets.token_bytes(32)
         self._quota_per_hour = max(1, quota_per_hour)
+        self._command_runner = command_runner or _run_fixed_argv
         self._audit = get_audit_logger()
         self._init_db()
 
     def update_config(self, config: BridgeConfig) -> None:
         """Update the controller's active BridgeConfig (e.g., runtime safety flags)."""
         self._config = config
+
+    def _validate_action_args(
+        self, action_name: str, args: dict[str, Any], *, for_execution: bool = False
+    ) -> dict[str, Any]:
+        if action_name == "bounded_text_preview":
+            return _validate_preview_args(args)
+
+        if not isinstance(args, dict):
+            raise PolicyViolationError("args must be an object")
+
+        if action_name == "homelab_restart_service":
+            allowed_keys = {"service_name", "kind", "unit_name", "systemd_scope"}
+            unknown = set(args.keys()) - allowed_keys
+            if unknown:
+                raise PolicyViolationError(f"Unsupported action arguments: {sorted(unknown)}")
+            service_name = validate_service_id(args.get("service_name"))
+            allowlist = _load_homelab_allowlist_or_deny(
+                self._config.homelab_config_path, for_execution=for_execution
+            )
+            spec = allowlist.services.get(service_name)
+            if spec is None:
+                err = f"Service {service_name!r} is not in the homelab allowlist"
+                raise ActionDeniedError(err) if for_execution else PolicyViolationError(err)
+            if not spec.allow_restart or spec.kind not in {"systemd", "windows_service"}:
+                err = f"Service {service_name!r} is not approved for restart"
+                raise ActionDeniedError(err) if for_execution else PolicyViolationError(err)
+            canonical: dict[str, Any] = {
+                "service_name": service_name,
+                "kind": spec.kind,
+                "unit_name": spec.unit_name,
+                "systemd_scope": spec.systemd_scope,
+            }
+            for k in ("kind", "unit_name", "systemd_scope"):
+                if k in args and args[k] != canonical[k]:
+                    err = f"Service {service_name!r} configuration changed for {k}"
+                    raise ActionDeniedError(err) if for_execution else PolicyViolationError(err)
+            return canonical
+
+        if action_name == "homelab_run_maintenance_script":
+            allowed_keys = {"script_id", "path", "sha256", "args"}
+            unknown = set(args.keys()) - allowed_keys
+            if unknown:
+                raise PolicyViolationError(f"Unsupported action arguments: {sorted(unknown)}")
+            script_id = validate_service_id(args.get("script_id"))
+            allowlist = _load_homelab_allowlist_or_deny(
+                self._config.homelab_config_path, for_execution=for_execution
+            )
+            script_spec = allowlist.maintenance_scripts.get(script_id)
+            if script_spec is None:
+                err = f"Maintenance script {script_id!r} is not in the homelab allowlist"
+                raise ActionDeniedError(err) if for_execution else PolicyViolationError(err)
+            script_path = Path(script_spec.path)
+            if not script_path.is_file():
+                err = f"Maintenance script file missing: {script_path.name}"
+                raise ActionDeniedError(err) if for_execution else PolicyViolationError(err)
+            actual_hash = _sha256_file(script_path)
+            if actual_hash != script_spec.sha256:
+                err = f"Maintenance script SHA-256 mismatch for {script_id!r}"
+                raise ActionDeniedError(err) if for_execution else PolicyViolationError(err)
+            canonical = {
+                "script_id": script_id,
+                "path": script_spec.path,
+                "sha256": script_spec.sha256,
+                "args": list(script_spec.args),
+            }
+            for k in ("path", "sha256", "args"):
+                if k in args and args[k] != canonical[k]:
+                    err = f"Maintenance script {script_id!r} specification mismatch for {k}"
+                    raise ActionDeniedError(err) if for_execution else PolicyViolationError(err)
+            return canonical
+
+        raise PolicyViolationError(f"Unsupported action: {action_name!r}")
 
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
@@ -166,7 +281,7 @@ class ControlledActionController:
         if not isinstance(actor_id, str) or not actor_id.strip():
             raise PolicyViolationError("actor_id is required")
         actor = actor_id.strip()[:64]
-        validated_args = _validate_preview_args(args)
+        validated_args = self._validate_action_args(action_name, args, for_execution=False)
         canonical = _canonical_json(validated_args)
         args_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
         bounded_ttl = max(5, min(int(ttl_seconds), 900))
@@ -405,7 +520,7 @@ class ControlledActionController:
             )
             raise ActionDeniedError("Controlled actions are disabled by default")
 
-        validated_args = _validate_preview_args(args)
+        validated_args = self._validate_action_args(action_name, args, for_execution=True)
         args_hash = hashlib.sha256(_canonical_json(validated_args).encode("utf-8")).hexdigest()
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
@@ -486,16 +601,13 @@ class ControlledActionController:
                 if quota_row and int(quota_row["cnt"]) >= self._quota_per_hour:
                     raise ActionDeniedError("Hourly action quota exceeded")
 
-                result = {
-                    "executed": True,
-                    "approval_id": approval_id,
-                    "action_name": action_name,
-                    "label": validated_args["label"],
-                    "preview_length": len(validated_args["text"]),
-                    "executed_at": now_iso,
-                    "idempotency_key": idempotency_key,
-                    "idempotent_replay": False,
-                }
+                result = self._execute_validated_action(
+                    approval_id=approval_id,
+                    action_name=action_name,
+                    validated_args=validated_args,
+                    now_iso=now_iso,
+                    idempotency_key=idempotency_key,
+                )
                 conn.execute(
                     """
                     UPDATE action_approvals
@@ -544,6 +656,95 @@ class ControlledActionController:
             details={"approval_id": approval_id, "action_name": action_name},
         )
         return result
+
+    def _execute_validated_action(
+        self,
+        *,
+        approval_id: str,
+        action_name: str,
+        validated_args: dict[str, Any],
+        now_iso: str,
+        idempotency_key: str,
+    ) -> dict[str, Any]:
+        if action_name == "bounded_text_preview":
+            return {
+                "executed": True,
+                "approval_id": approval_id,
+                "action_name": action_name,
+                "label": validated_args["label"],
+                "preview_length": len(validated_args["text"]),
+                "executed_at": now_iso,
+                "idempotency_key": idempotency_key,
+                "idempotent_replay": False,
+            }
+
+        if action_name == "homelab_restart_service":
+            kind = validated_args["kind"]
+            unit_name = str(validated_args["unit_name"])
+            if kind == "systemd":
+                systemctl_bin = shutil.which("systemctl")
+                if not systemctl_bin:
+                    raise ActionDeniedError("systemctl binary not available on this host")
+                argv = [systemctl_bin]
+                if validated_args.get("systemd_scope") == "user":
+                    argv.append("--user")
+                argv.extend(["restart", "--", unit_name])
+                rc, stdout, stderr = self._command_runner(argv, 10.0)
+            else:
+                if os.name != "nt" and self._command_runner is _run_fixed_argv:
+                    raise ActionDeniedError("Windows service restart requires Windows")
+                sc_bin = shutil.which("sc") or "sc"
+                rc_stop, out_stop, err_stop = self._command_runner(
+                    [sc_bin, "stop", unit_name], 10.0
+                )
+                rc_start, out_start, err_start = self._command_runner(
+                    [sc_bin, "start", unit_name], 10.0
+                )
+                rc = rc_start if rc_stop == 0 else rc_stop
+                stdout = f"{out_stop}\n{out_start}".strip()
+                stderr = f"{err_stop}\n{err_start}".strip()
+
+            return {
+                "executed": True,
+                "approval_id": approval_id,
+                "action_name": action_name,
+                "service_name": validated_args["service_name"],
+                "unit_name": unit_name,
+                "exit_code": rc,
+                "stdout": redact_text(stdout[:MAX_ACTION_OUTPUT_CHARS]),
+                "stderr": redact_text(stderr[:MAX_ACTION_OUTPUT_CHARS]),
+                "executed_at": now_iso,
+                "idempotency_key": idempotency_key,
+                "idempotent_replay": False,
+            }
+
+        if action_name == "homelab_run_maintenance_script":
+            script_id = str(validated_args["script_id"])
+            allowlist = _load_homelab_allowlist_or_deny(
+                self._config.homelab_config_path, for_execution=True
+            )
+            script_spec = allowlist.maintenance_scripts.get(script_id)
+            if script_spec is None:
+                raise ActionDeniedError(f"Maintenance script {script_id!r} removed from allowlist")
+            script_path = Path(script_spec.path)
+            if not script_path.is_file() or _sha256_file(script_path) != script_spec.sha256:
+                raise ActionDeniedError(f"Maintenance script SHA-256 mismatch for {script_id!r}")
+            argv = [script_spec.path, *script_spec.args]
+            rc, stdout, stderr = self._command_runner(argv, float(script_spec.timeout_seconds))
+            return {
+                "executed": True,
+                "approval_id": approval_id,
+                "action_name": action_name,
+                "script_id": script_id,
+                "exit_code": rc,
+                "stdout": redact_text(stdout[:MAX_ACTION_OUTPUT_CHARS]),
+                "stderr": redact_text(stderr[:MAX_ACTION_OUTPUT_CHARS]),
+                "executed_at": now_iso,
+                "idempotency_key": idempotency_key,
+                "idempotent_replay": False,
+            }
+
+        raise ActionDeniedError(f"Unsupported action: {action_name!r}")
 
     def execution_count(self) -> int:
         """Return total executed actions recorded in SQLite."""

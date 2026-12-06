@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -22,6 +23,8 @@ MAX_ALLOWED_BYTES = 2 * 1024 * 1024  # 2 MiB
 MIN_ALLOWED_BYTES = 256
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+TAILSCALE_CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+PRIVATE_HOSTNAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{0,252}$")
 SERVICE_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
 DISALLOWED_SUBSTRINGS = ("://", "/", "\\", "..", ";", "|", "&", "$", "`", "\n", "\r", "\x00")
 
@@ -75,6 +78,44 @@ def validate_loopback_url(url: str, *, allow_path: bool = False) -> str:
     return url.strip().rstrip("/")
 
 
+def validate_homelab_health_url(url: str) -> str:
+    """Validate an allowlisted homelab health URL (loopback, RFC1918, CGNAT, or .ts.net/.local)."""
+    if not isinstance(url, str) or not url.strip():
+        raise PolicyViolationError("Homelab health URL must be a non-empty string")
+    parsed = urlsplit(url.strip())
+    if parsed.scheme not in {"http", "https"}:
+        raise PolicyViolationError(f"Unsupported URL scheme: {parsed.scheme!r}")
+    if parsed.username or parsed.password:
+        raise PolicyViolationError("URLs must not embed credentials")
+    if ".." in parsed.path.split("/"):
+        raise PolicyViolationError("Endpoint URL path must not contain '..' segments")
+    if parsed.query or parsed.fragment:
+        raise PolicyViolationError("Homelab health URL must not include query or fragment")
+
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        raise PolicyViolationError("Homelab health URL must specify a host")
+    if host in LOOPBACK_HOSTS:
+        return url.strip().rstrip("/")
+
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        if PRIVATE_HOSTNAME_RE.fullmatch(host) and (
+            host.endswith(".ts.net") or host.endswith(".local")
+        ):
+            return url.strip().rstrip("/")
+        raise PolicyViolationError(
+            f"Host {host!r} is not an allowed loopback, LAN, or Tailscale target"
+        ) from None
+
+    if ip_obj.is_unspecified or ip_obj.is_link_local or ip_obj.is_multicast:
+        raise PolicyViolationError(f"Unsafe IP target {host!r} is prohibited")
+    if ip_obj.is_loopback or ip_obj.is_private or ip_obj in TAILSCALE_CGNAT_NET:
+        return url.strip().rstrip("/")
+    raise PolicyViolationError(f"Public IP target {host!r} is prohibited by homelab policy")
+
+
 def _parse_bool_env(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
     if raw is None:
@@ -106,6 +147,13 @@ ALLOWLISTED_SERVICES: dict[str, ServiceSpec] = {
         health_path="/v1/models",
         models_path="/api/v0/models",
     ),
+    "homelab": ServiceSpec(
+        service_id="homelab",
+        owner="local-homelab",
+        permission_scope="read-only:telemetry,services,nodes",
+        health_path="",
+        models_path="",
+    ),
 }
 
 
@@ -122,6 +170,7 @@ class BridgeConfig:
     max_bytes: int = DEFAULT_MAX_BYTES
     memory_db_path: Path = Path("data/memory.db")
     audit_log_path: Path | None = None
+    homelab_config_path: Path | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in {"live", "simulated"}:
@@ -169,6 +218,10 @@ class BridgeConfig:
         audit_log_path = (
             Path(audit_raw).expanduser() if audit_raw else (db_path.parent / "audit.jsonl")
         )
+        homelab_raw = os.environ.get("BRIDGE_HOMELAB_CONFIG")
+        homelab_config_path = (
+            Path(homelab_raw).expanduser() if homelab_raw and homelab_raw.strip() else None
+        )
         return cls(
             mode=mode,
             read_only_mode=read_only_mode,
@@ -179,6 +232,7 @@ class BridgeConfig:
             max_bytes=max_bytes,
             memory_db_path=db_path,
             audit_log_path=audit_log_path,
+            homelab_config_path=homelab_config_path,
         )
 
 
@@ -265,15 +319,13 @@ class BoundedHttpResult:
     error: str | None
 
 
-async def bounded_http_get_json(
+async def _bounded_http_get_json_validated(
     url: str,
     *,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int = DEFAULT_MAX_BYTES,
 ) -> BoundedHttpResult:
-    """Perform a loopback-only HTTP GET expecting a bounded JSON object."""
-    validate_loopback_url(url, allow_path=True)
-
+    """Perform a pre-validated HTTP GET expecting a bounded JSON object."""
     started = time.monotonic()
     try:
         async with httpx.AsyncClient(
@@ -367,3 +419,29 @@ async def bounded_http_get_json(
             payload=None,
             error=f"Connection failed: {type(exc).__name__}",
         )
+
+
+async def bounded_http_get_json(
+    url: str,
+    *,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    max_bytes: int = DEFAULT_MAX_BYTES,
+) -> BoundedHttpResult:
+    """Perform a loopback-only HTTP GET expecting a bounded JSON object."""
+    validated = validate_loopback_url(url, allow_path=True)
+    return await _bounded_http_get_json_validated(
+        validated, timeout_seconds=timeout_seconds, max_bytes=max_bytes
+    )
+
+
+async def bounded_private_http_get_json(
+    url: str,
+    *,
+    timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+    max_bytes: int = 64 * 1024,
+) -> BoundedHttpResult:
+    """Perform a homelab private/loopback/Tailscale HTTP GET expecting a bounded JSON object."""
+    validated = validate_homelab_health_url(url)
+    return await _bounded_http_get_json_validated(
+        validated, timeout_seconds=timeout_seconds, max_bytes=max_bytes
+    )

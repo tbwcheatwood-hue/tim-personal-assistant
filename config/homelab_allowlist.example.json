@@ -1,0 +1,34 @@
+{
+  "services": {
+    "lm-studio-http": {
+      "kind": "http_loopback",
+      "health_url": "http://127.0.0.1:1234/v1/models",
+      "allow_restart": false
+    },
+    "pipewire-user": {
+      "kind": "systemd",
+      "unit_name": "pipewire.service",
+      "systemd_scope": "user",
+      "allow_restart": false
+    }
+  },
+  "nodes": {
+    "nas-tailscale": {
+      "kind": "tailscale",
+      "tailscale_name": "my-homelab-nas"
+    },
+    "router-health": {
+      "kind": "http_health",
+      "health_url": "http://192.168.1.10:8080/health"
+    }
+  },
+  "maintenance_scripts": {
+    "example-disk-report": {
+      "path": "/home/livingroom/scripts/disk_report.sh",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "description": "Example read-only maintenance report script (replace sha256 before enabling)",
+      "timeout_seconds": 10.0,
+      "args": []
+    }
+  }
+}

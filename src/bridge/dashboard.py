@@ -34,6 +34,26 @@ def build_tool_permissions(
     ]
     if registry.has("lm-studio"):
         perms.append({"tool": "lm_studio_models", "scope": "read-only:lm-studio", "enabled": True})
+    if registry.has("homelab"):
+        perms.extend(
+            [
+                {
+                    "tool": "homelab_host_metrics",
+                    "scope": "read-only:homelab",
+                    "enabled": True,
+                },
+                {
+                    "tool": "homelab_service_status",
+                    "scope": "read-only:homelab:allowlist",
+                    "enabled": True,
+                },
+                {
+                    "tool": "homelab_node_status",
+                    "scope": "read-only:homelab:allowlist",
+                    "enabled": True,
+                },
+            ]
+        )
     perms.extend(
         [
             {"tool": "memory_search", "scope": "read-only:namespace", "enabled": True},

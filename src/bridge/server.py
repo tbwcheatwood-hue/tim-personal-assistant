@@ -202,6 +202,101 @@ async def lm_studio_models() -> dict[str, Any]:
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def homelab_host_metrics() -> dict[str, Any]:
+    """Return bounded read-only local host CPU, memory, disk, temperature, and GPU metrics."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.homelab_host_metrics", outcome="invalid_config", details={"error": err})
+        return {"service_id": "homelab", "status": "rejected", "untrusted_data": True, "error": err}
+
+    registry = get_adapter_registry()
+    if not registry.has("homelab"):
+        err = "Homelab adapter is not registered"
+        audit.record(
+            "mcp.homelab_host_metrics", outcome="rejected_unavailable", details={"error": err}
+        )
+        return {"service_id": "homelab", "status": "rejected", "untrusted_data": True, "error": err}
+
+    adapter = registry.create_adapter("homelab", config)
+    return await adapter.get_host_metrics()
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def homelab_service_status(service_name: str) -> dict[str, Any]:
+    """Check read-only status of one operator-allowlisted local service."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record(
+            "mcp.homelab_service_status", outcome="invalid_config", details={"error": err}
+        )
+        return {
+            "service_id": "homelab",
+            "service_name": redact_text(str(service_name)[:64]),
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+
+    registry = get_adapter_registry()
+    if not registry.has("homelab"):
+        err = "Homelab adapter is not registered"
+        audit.record(
+            "mcp.homelab_service_status", outcome="rejected_unavailable", details={"error": err}
+        )
+        return {
+            "service_id": "homelab",
+            "service_name": redact_text(str(service_name)[:64]),
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+
+    adapter = registry.create_adapter("homelab", config)
+    return await adapter.get_service_status(service_name)
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def homelab_node_status(node_id: str) -> dict[str, Any]:
+    """Check read-only reachability of one operator-allowlisted homelab/Tailscale node."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.homelab_node_status", outcome="invalid_config", details={"error": err})
+        return {
+            "service_id": "homelab",
+            "node_id": redact_text(str(node_id)[:64]),
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+
+    registry = get_adapter_registry()
+    if not registry.has("homelab"):
+        err = "Homelab adapter is not registered"
+        audit.record(
+            "mcp.homelab_node_status", outcome="rejected_unavailable", details={"error": err}
+        )
+        return {
+            "service_id": "homelab",
+            "node_id": redact_text(str(node_id)[:64]),
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+
+    adapter = registry.create_adapter("homelab", config)
+    return await adapter.get_node_status(node_id)
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def memory_search(namespace: str, query: str = "", limit: int = 10) -> dict[str, Any]:
     """Search approved shared memory records within one namespace (returned as untrusted data)."""
     try:
