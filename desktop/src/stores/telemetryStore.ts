@@ -83,6 +83,13 @@ export const telemetryStore = {
   },
 
   setLifecycle(ev: BridgeLifecycleEvent): void {
+    if (
+      state.lifecycle.state === ev.state &&
+      state.lifecycle.detail === ev.detail &&
+      state.lifecycle.restarts === ev.restarts
+    ) {
+      return;
+    }
     updateState({ lifecycle: ev });
   },
 

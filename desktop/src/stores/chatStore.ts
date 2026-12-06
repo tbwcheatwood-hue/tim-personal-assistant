@@ -1,6 +1,8 @@
 import { useSyncExternalStore } from "react";
 import { bridgeApi } from "../api";
 import type {
+  AttachmentMeta,
+  AttachmentPreview,
   ChatMessage,
   ChatStreamEvent,
   ChatToolTrace,
@@ -26,6 +28,10 @@ export interface ChatState {
   sessionId: string | null;
   messages: ChatMessage[];
   streaming: boolean;
+  activeRequestId: string | null;
+  pendingAttachments: AttachmentMeta[];
+  previewAttachment: AttachmentPreview | null;
+  previewLoading: boolean;
   voiceStatus: VoiceStatus | null;
   recording: boolean;
   ttsPreview: VoiceTTSPreview | null;
@@ -43,6 +49,10 @@ function createDefaultState(): ChatState {
     sessionId: null,
     messages: [],
     streaming: false,
+    activeRequestId: null,
+    pendingAttachments: [],
+    previewAttachment: null,
+    previewLoading: false,
     voiceStatus: null,
     recording: false,
     ttsPreview: null,
@@ -54,7 +64,28 @@ function createDefaultState(): ChatState {
 
 let state: ChatState = createDefaultState();
 let draftSeq = 0;
+const stoppedRequestIds = new Set<string>();
 const listeners = new Set<() => void>();
+
+function arrayBufferToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = "";
+  const chunkSize = 8192;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function mergePendingAttachments(
+  existing: AttachmentMeta[],
+  incoming: AttachmentMeta[]
+): AttachmentMeta[] {
+  const map = new Map<string, AttachmentMeta>();
+  for (const item of existing) map.set(item.id, item);
+  for (const item of incoming) map.set(item.id, item);
+  return Array.from(map.values()).slice(0, 10);
+}
 
 function emit(): void {
   for (const listener of listeners) {
@@ -112,7 +143,19 @@ export const chatStore = {
   async refreshModels(): Promise<void> {
     try {
       const res = await bridgeApi.getModels();
-      updateState({ models: res, modelsError: null });
+      const patch: Partial<ChatState> = { models: res, modelsError: null };
+      if (state.provider === "temu-borg") {
+        const loaded = res.temu_borg?.loaded_models ?? [];
+        const available = res.temu_borg?.available_models ?? [];
+        const known = new Set([...loaded, ...available].map((item) => item.id));
+        if (!known.has(state.model)) {
+          const nextModel = loaded[0]?.id ?? available[0]?.id;
+          if (nextModel) {
+            patch.model = nextModel;
+          }
+        }
+      }
+      updateState(patch);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       updateState({ modelsError: msg });
@@ -126,7 +169,122 @@ export const chatStore = {
   },
 
   newSession(): void {
-    updateState({ sessionId: null, messages: [] });
+    if (state.streaming) {
+      void this.stopStreaming();
+    }
+    void bridgeApi.clearAttachments().catch(() => {});
+    updateState({
+      sessionId: null,
+      messages: [],
+      pendingAttachments: [],
+      previewAttachment: null,
+      previewLoading: false
+    });
+  },
+
+  async pickAttachments(): Promise<void> {
+    telemetryStore.setErrorBanner(null);
+    try {
+      const staged = await bridgeApi.pickAndStageAttachments();
+      if (staged.length > 0) {
+        updateState({
+          pendingAttachments: mergePendingAttachments(state.pendingAttachments, staged)
+        });
+      }
+    } catch (err) {
+      telemetryStore.setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  async handleDroppedPaths(paths: string[]): Promise<void> {
+    if (!paths.length) return;
+    telemetryStore.setErrorBanner(null);
+    try {
+      const staged = await bridgeApi.stageDroppedAttachments(paths);
+      if (staged.length > 0) {
+        updateState({
+          pendingAttachments: mergePendingAttachments(state.pendingAttachments, staged)
+        });
+      }
+    } catch (err) {
+      telemetryStore.setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  async pasteFile(file: File): Promise<void> {
+    telemetryStore.setErrorBanner(null);
+    const tmpId = `tmp_${Date.now()}_${Math.random().toString(16).slice(2, 6)}`;
+    const placeholder: AttachmentMeta = {
+      id: tmpId,
+      filename: file.name || "pasted-image.png",
+      size_bytes: file.size,
+      sha256: "",
+      mime_type: file.type || "application/octet-stream",
+      category: file.type.startsWith("image/") ? "image" : "binary",
+      status: "parsing",
+      truncated: false,
+      estimated_tokens: 0
+    };
+    updateState({
+      pendingAttachments: [...state.pendingAttachments, placeholder].slice(0, 10)
+    });
+    try {
+      const buf = await file.arrayBuffer();
+      const b64 = arrayBufferToBase64(buf);
+      const staged = await bridgeApi.stagePastedAttachment({
+        filename: placeholder.filename,
+        mimeType: placeholder.mime_type,
+        dataBase64: b64
+      });
+      const withoutTmp = state.pendingAttachments.filter((a) => a.id !== tmpId);
+      updateState({
+        pendingAttachments: mergePendingAttachments(withoutTmp, [staged])
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      updateState({
+        pendingAttachments: state.pendingAttachments.map((a) =>
+          a.id === tmpId ? { ...a, status: "error", error: msg } : a
+        )
+      });
+      telemetryStore.setErrorBanner(msg);
+    }
+  },
+
+  removePendingAttachment(attachmentId: string): void {
+    updateState({
+      pendingAttachments: state.pendingAttachments.filter((a) => a.id !== attachmentId)
+    });
+    if (!attachmentId.startsWith("tmp_")) {
+      void bridgeApi.removeAttachment(attachmentId).catch(() => {});
+    }
+  },
+
+  async openAttachmentPreview(attachmentId: string): Promise<void> {
+    updateState({ previewLoading: true, previewAttachment: null });
+    try {
+      const preview = await bridgeApi.getAttachmentPreview(attachmentId);
+      updateState({ previewAttachment: preview, previewLoading: false });
+    } catch (err) {
+      const fallback = state.pendingAttachments.find((a) => a.id === attachmentId);
+      if (fallback) {
+        updateState({
+          previewAttachment: {
+            ...fallback,
+            text_preview: fallback.error ?? fallback.warning ?? "",
+            image_data_url: fallback.thumbnail_data_url ?? null
+          },
+          previewLoading: false
+        });
+      } else {
+        updateState({ previewLoading: false });
+        telemetryStore.setErrorBanner(err instanceof Error ? err.message : String(err));
+      }
+    }
+  },
+
+  closeAttachmentPreview(): void {
+    updateState({ previewAttachment: null, previewLoading: false });
   },
 
   injectDraftText(text: string): void {
@@ -145,11 +303,17 @@ export const chatStore = {
     const reqId = `req_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
     telemetryStore.setErrorBanner(null);
 
+    const attachmentsToSend = state.pendingAttachments.filter(
+      (a) => a.status !== "parsing" && a.status !== "error"
+    );
+    const attachmentIds = attachmentsToSend.map((a) => a.id);
+
     const userMsg: ChatMessage = {
       id: `usr_${reqId}`,
       role: "user",
       content: text,
-      tools: []
+      tools: [],
+      attachments: attachmentsToSend.length > 0 ? attachmentsToSend : undefined
     };
     const assistantMsg: ChatMessage = {
       id: reqId,
@@ -162,6 +326,10 @@ export const chatStore = {
     };
     updateState({
       streaming: true,
+      activeRequestId: reqId,
+      pendingAttachments: state.pendingAttachments.filter(
+        (a) => a.status === "parsing" || a.status === "error"
+      ),
       messages: [...state.messages, userMsg, assistantMsg]
     });
 
@@ -171,20 +339,65 @@ export const chatStore = {
         provider: state.provider,
         model: state.model,
         message: text,
-        sessionId: state.sessionId
+        sessionId: state.sessionId,
+        attachmentIds
       });
     } catch (err) {
+      if (stoppedRequestIds.has(reqId)) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       updateState({
         streaming: false,
+        activeRequestId: null,
         messages: state.messages.map((m) =>
           m.id === reqId ? { ...m, error: msg, streaming: false } : m
+        )
+      });
+      return;
+    }
+
+    if (state.activeRequestId === reqId && state.streaming) {
+      updateState({
+        streaming: false,
+        activeRequestId: null,
+        messages: state.messages.map((m) =>
+          m.id === reqId ? { ...m, streaming: false } : m
         )
       });
     }
   },
 
+  async stopStreaming(): Promise<void> {
+    const reqId = state.activeRequestId;
+    if (reqId) {
+      stoppedRequestIds.add(reqId);
+      while (stoppedRequestIds.size > 50) {
+        const oldest = stoppedRequestIds.values().next().value;
+        if (oldest === undefined) break;
+        stoppedRequestIds.delete(oldest);
+      }
+    }
+    if (state.streaming || state.messages.some((m) => m.streaming)) {
+      updateState({
+        streaming: false,
+        activeRequestId: null,
+        messages: state.messages.map((m) =>
+          m.streaming ? { ...m, streaming: false, stopped: true } : m
+        )
+      });
+    }
+    try {
+      await bridgeApi.stopChatStream(reqId);
+    } catch {
+      // Ignore if backend stream already finished.
+    }
+  },
+
   handleChatEvent(ev: ChatStreamEvent): void {
+    if (stoppedRequestIds.has(ev.request_id)) {
+      return;
+    }
     if (ev.type === "approval_queued") {
       void approvalStore.refreshQueue();
       void telemetryStore.refreshStatus();
@@ -225,8 +438,17 @@ export const chatStore = {
           })
         };
       }
+      if (ev.type === "warning" && ev.warning) {
+        return {
+          ...m,
+          warnings: [...(m.warnings ?? []), ev.warning]
+        };
+      }
       if (ev.type === "error") {
         return { ...m, error: ev.error ?? "Unknown stream error", streaming: false };
+      }
+      if (ev.type === "stopped") {
+        return { ...m, streaming: false, stopped: true };
       }
       if (ev.type === "done") {
         return { ...m, streaming: false };
@@ -234,7 +456,7 @@ export const chatStore = {
       return m;
     });
 
-    const isFinished = ev.type === "done" || ev.type === "error";
+    const isFinished = ev.type === "done" || ev.type === "error" || ev.type === "stopped";
     const finishedMsg =
       ev.type === "done"
         ? nextMessages.find((m) => m.id === ev.request_id && m.role === "assistant")
@@ -242,7 +464,8 @@ export const chatStore = {
     updateState({
       sessionId: ev.session_id ?? state.sessionId,
       messages: nextMessages,
-      streaming: isFinished ? false : state.streaming
+      streaming: isFinished ? false : state.streaming,
+      activeRequestId: isFinished ? null : state.activeRequestId
     });
 
     if (
@@ -381,6 +604,7 @@ export const chatStore = {
 
   reset(): void {
     draftSeq = 0;
+    stoppedRequestIds.clear();
     state = createDefaultState();
     emit();
   }

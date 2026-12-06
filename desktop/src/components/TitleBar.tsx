@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Command, CopyCheck, Minus, Square, X } from "lucide-react";
+import { Command, CopyCheck, Flame, Minus, Square, X } from "lucide-react";
 import { layoutStore } from "../stores/layoutStore";
 import {
   closeWindow,
@@ -30,7 +30,7 @@ export const TitleBar: React.FC = React.memo(() => {
           void toggleMaximizeWindow().then(setMaximized);
         }}
       >
-        <span className="titlebar-mark" aria-hidden="true" />
+        <Flame size={15} className="titlebar-mark-flame" aria-hidden="true" data-testid="titlebar-campfire-icon" />
         <span className="titlebar-title" data-tauri-drag-region="">
           Tim Personal Assistant
         </span>

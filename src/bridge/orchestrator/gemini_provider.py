@@ -9,6 +9,7 @@ import threading
 from collections.abc import AsyncIterator, Callable
 from typing import Any
 
+import httpx
 from google import genai
 
 from bridge.audit import get_audit_logger, redact_text
@@ -70,11 +71,13 @@ class GeminiProvider:
         loop = asyncio.get_running_loop()
         queue: asyncio.Queue[tuple[str, Any]] = asyncio.Queue()
         stop_event = threading.Event()
+        stream_holder: list[Any] = [None]
 
         def _worker() -> None:
             stream: Any = None
             try:
                 stream = client.interactions.create(**create_kwargs)
+                stream_holder[0] = stream
                 for event in stream:
                     if stop_event.is_set():
                         break
@@ -105,6 +108,13 @@ class GeminiProvider:
                     break
         finally:
             stop_event.set()
+            active_stream = stream_holder[0]
+            close_stream = getattr(active_stream, "close", None)
+            if callable(close_stream):
+                try:
+                    close_stream()
+                except Exception as exc:
+                    _LOG.debug("Error closing aborted Gemini stream: %s", exc)
 
     async def stream_turn(
         self,
@@ -113,6 +123,7 @@ class GeminiProvider:
         message: str,
         previous_interaction_id: str | None = None,
         system_instruction: str = "",
+        input_override: Any = None,
     ) -> AsyncIterator[dict[str, Any]]:
         """Stream one user turn (plus bounded tool-calling rounds) via Interactions API."""
         selected_model = model.strip() or DEFAULT_GEMINI_MODEL
@@ -153,7 +164,7 @@ class GeminiProvider:
             yield {"type": "error", "error": err}
             return
 
-        current_input: Any = message
+        current_input: Any = input_override if input_override is not None else message
         current_prev_id = previous_interaction_id
         last_interaction_id = previous_interaction_id
         usage_summary: dict[str, Any] | None = None
@@ -177,6 +188,10 @@ class GeminiProvider:
                     "tools": GEMINI_TOOL_DECLARATIONS,
                     "stream": True,
                 }
+                if self._client_factory is None:
+                    create_kwargs["timeout"] = httpx.Timeout(
+                        connect=10.0, read=120.0, write=30.0, pool=10.0
+                    )
                 if system_instruction:
                     create_kwargs["system_instruction"] = system_instruction
                 if current_prev_id:
@@ -242,6 +257,11 @@ class GeminiProvider:
                         elif ev_type == "error":
                             err_obj = getattr(event, "error", None)
                             err_msg = redact_text(str(err_obj or "Gemini stream error"))
+                            self._audit.record(
+                                "orchestrator.gemini.turn",
+                                outcome="error",
+                                details={"model": selected_model, "error": err_msg},
+                            )
                             yield {"type": "error", "error": err_msg}
                             return
                 except Exception as exc:
@@ -327,6 +347,14 @@ class GeminiProvider:
                 "type": "error",
                 "error": f"Exceeded maximum tool-call rounds ({self._max_tool_rounds})",
             }
+        except Exception as exc:
+            err = redact_text(f"Gemini turn failed: {type(exc).__name__}: {exc}")
+            self._audit.record(
+                "orchestrator.gemini.turn",
+                outcome="error",
+                details={"model": selected_model, "error": err},
+            )
+            yield {"type": "error", "error": err}
         finally:
             close_client = getattr(client, "close", None)
             if callable(close_client):

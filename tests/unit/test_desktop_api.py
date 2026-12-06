@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import time
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 from starlette.testclient import TestClient
 
+import bridge.desktop_api as desktop_api_mod
 from bridge.desktop_api import DesktopBridgeContext, create_desktop_app
 from bridge.policy import BridgeConfig
 
@@ -258,3 +264,171 @@ def test_desktop_api_kill_switch_blocks_memory_approval(tmp_path: Path) -> None:
     )
     assert res.status_code == 403
     assert ctx.memory.search("proj", "host")["count"] == 0
+
+
+def test_desktop_api_chat_stream_converts_unhandled_error_and_emits_keepalive(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    client, ctx, headers = _make_client(tmp_path)
+
+    async def _boom_stream(**_kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        yield {"type": "session", "session_id": "sess_1"}
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ctx.router, "stream_chat", _boom_stream)
+    err_resp = client.post(
+        "/api/chat/stream",
+        headers=headers,
+        json={"provider": "gemini", "model": "gemini-4-neon", "message": "hello"},
+    )
+    assert err_resp.status_code == 200
+    assert "event: error" in err_resp.text
+    assert "RuntimeError: boom" in err_resp.text
+
+    monkeypatch.setattr(desktop_api_mod, "SSE_KEEPALIVE_INTERVAL_SECONDS", 0.02)
+
+    async def _slow_stream(**_kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+        await asyncio.sleep(0.06)
+        yield {"type": "done", "provider": "gemini", "model": "gemini-4-neon", "session_id": "s2"}
+
+    monkeypatch.setattr(ctx.router, "stream_chat", _slow_stream)
+    keepalive_resp = client.post(
+        "/api/chat/stream",
+        headers=headers,
+        json={"provider": "gemini", "model": "gemini-4-neon", "message": "hello"},
+    )
+    assert keepalive_resp.status_code == 200
+    assert ": keepalive\n\n" in keepalive_resp.text
+    assert "event: done" in keepalive_resp.text
+
+
+def test_desktop_api_chat_stop_cancels_active_stream(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    raw_client, ctx, headers = _make_client(tmp_path)
+    with raw_client as client:
+        idle_stop = client.post("/api/chat/stop", headers=headers, json={})
+        assert idle_stop.status_code == 200
+        assert idle_stop.json() == {"stopped": False, "cancelled_count": 0}
+
+        started = threading.Event()
+        closed = threading.Event()
+
+        async def _hanging_stream(**_kwargs: Any) -> AsyncIterator[dict[str, Any]]:
+            try:
+                yield {"type": "session", "session_id": "sess_stop"}
+                started.set()
+                await asyncio.sleep(10.0)
+            finally:
+                closed.set()
+
+        monkeypatch.setattr(ctx.router, "stream_chat", _hanging_stream)
+
+        captured: dict[str, Any] = {}
+
+        def _run_stream() -> None:
+            captured["resp"] = client.post(
+                "/api/chat/stream",
+                headers=headers,
+                json={
+                    "request_id": "req_stop_1",
+                    "provider": "gemini",
+                    "model": "gemini-4-neon",
+                    "message": "hang forever",
+                },
+            )
+
+        worker = threading.Thread(target=_run_stream, daemon=True)
+        worker.start()
+        assert started.wait(timeout=2.0)
+
+        deadline = time.monotonic() + 2.0
+        while "req_stop_1" not in ctx.active_chat_cancels and time.monotonic() < deadline:
+            time.sleep(0.01)
+
+        stop_resp = client.post(
+            "/api/chat/stop",
+            headers=headers,
+            json={"request_id": "req_stop_1"},
+        )
+        assert stop_resp.status_code == 200
+        assert stop_resp.json() == {"stopped": True, "cancelled_count": 1}
+
+        worker.join(timeout=2.0)
+        assert not worker.is_alive()
+        assert closed.wait(timeout=1.0)
+        stream_resp = captured["resp"]
+        assert stream_resp.status_code == 200
+        assert "event: stopped" in stream_resp.text
+        assert '"request_id":"req_stop_1"' in stream_resp.text
+
+
+def test_desktop_api_attachments_upload_preview_chat_and_clear(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    raw_client, ctx, headers = _make_client(tmp_path)
+    with raw_client as client:
+        # 1. Upload bounded attachment
+        up = client.post(
+            "/api/attachments/upload",
+            headers={**headers, "X-Attachment-Filename": "report%20notes.md"},
+            content=b"# Summary\nLatency ok.\n",
+        )
+        assert up.status_code == 200
+        meta = up.json()
+        assert meta["filename"] == "report notes.md"
+        assert meta["category"] == "text"
+        att_id = meta["id"]
+
+        # 2. Preview
+        prev = client.get(f"/api/attachments/{att_id}/preview", headers=headers)
+        assert prev.status_code == 200
+        assert "Latency ok." in prev.json()["text_preview"]
+
+        # 3. Chat stream accepts attachment_ids even with blank text message
+        seen_att_ids: list[str] = []
+
+        async def _fake_stream(
+            *,
+            provider: str,
+            model: str,
+            message: str,
+            session_id: str | None = None,
+            attachment_ids: list[str] | None = None,
+        ) -> AsyncIterator[dict[str, Any]]:
+            seen_att_ids.extend(attachment_ids or [])
+            yield {"type": "session", "session_id": "s_att"}
+            yield {"type": "text_delta", "text": "Looked at file."}
+            yield {"type": "done", "provider": provider, "model": model, "session_id": "s_att"}
+
+        monkeypatch.setattr(ctx.router, "stream_chat", _fake_stream)
+        chat_resp = client.post(
+            "/api/chat/stream",
+            headers=headers,
+            json={
+                "provider": "gemini",
+                "model": "gemini-4-neon",
+                "message": "   ",
+                "attachment_ids": [att_id],
+            },
+        )
+        assert chat_resp.status_code == 200
+        assert seen_att_ids == [att_id]
+        assert "Looked at file." in chat_resp.text
+
+        # 4. Oversized upload rejected with 413
+        monkeypatch.setattr(desktop_api_mod, "MAX_ATTACHMENT_BYTES", 32)
+        too_big = client.post(
+            "/api/attachments/upload",
+            headers={**headers, "X-Attachment-Filename": "big.txt"},
+            content=b"a" * 64,
+        )
+        assert too_big.status_code == 413
+
+        # 5. Delete & clear
+        deleted = client.delete(f"/api/attachments/{att_id}", headers=headers)
+        assert deleted.status_code == 200
+        assert deleted.json()["removed"] is True
+        cleared = client.post("/api/attachments/clear", headers=headers, json={})
+        assert cleared.status_code == 200
+        assert cleared.json()["cleared_count"] == 0

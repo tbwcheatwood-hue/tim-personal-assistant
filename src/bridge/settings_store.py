@@ -86,7 +86,7 @@ class UserSettings(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    default_provider: Literal["gemini", "lm-studio"] = "gemini"
+    default_provider: Literal["gemini", "lm-studio", "temu-borg"] = "gemini"
     default_gemini_model: str = DEFAULT_GEMINI_MODEL
     lm_studio_base_url: str = DEFAULT_LM_STUDIO_URL
     temu_borg_base_url: str = DEFAULT_TEMU_BORG_URL

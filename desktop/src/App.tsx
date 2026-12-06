@@ -117,8 +117,9 @@ export const App: React.FC = () => {
 
     void bridgeApi
       .onLifecycleEvent((ev) => {
+        const prevState = telemetryStore.getSnapshot().lifecycle.state;
         telemetryStore.setLifecycle(ev);
-        if (ev.state === "connected") {
+        if (ev.state === "connected" && prevState !== "connected") {
           void telemetryStore.refreshStatus();
           void chatStore.refreshModels();
           void approvalStore.refreshQueue();
@@ -138,6 +139,15 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     const onGlobalKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key === "Escape" &&
+        !layoutStore.getSnapshot().commandPaletteOpen &&
+        chatStore.getSnapshot().streaming
+      ) {
+        e.preventDefault();
+        void chatStore.stopStreaming();
+        return;
+      }
       const mod = e.ctrlKey || e.metaKey;
       if (mod && e.key.toLowerCase() === "k") {
         e.preventDefault();

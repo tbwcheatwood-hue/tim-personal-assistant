@@ -16,6 +16,7 @@ from bridge.memory import MemoryService
 from bridge.orchestrator.gemini_provider import GeminiProvider
 from bridge.orchestrator.lm_studio_provider import LMStudioProvider
 from bridge.orchestrator.router import OrchestratorRouter
+from bridge.orchestrator.temu_borg_provider import TemuBorgProvider
 from bridge.orchestrator.tools import ALLOWED_LLM_TOOLS, BridgeToolExecutor
 from bridge.policy import BridgeConfig, RuntimeSafetyState
 from bridge.version import get_version
@@ -252,6 +253,86 @@ async def test_lm_studio_provider_streams_and_executes_tool_call(tmp_path: Path)
     assert events[0]["name"] == "bridge_capabilities"
     assert events[1]["result"]["version"] == get_version()
     assert events[-1]["messages"][-1]["content"] == f"Bridge version {get_version()}"
+
+
+@pytest.mark.asyncio
+async def test_temu_borg_provider_sends_bearer_and_streams(tmp_path: Path) -> None:
+    executor, _, _, _ = _make_executor(tmp_path)
+    seen_auth: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_auth.append(request.headers.get("authorization", ""))
+        assert request.url.path == "/v1/chat/completions"
+        sse = (
+            'data: {"choices":[{"delta":{"content":"swarm ready"}}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, text=sse, headers={"Content-Type": "text/event-stream"})
+
+    transport = httpx.MockTransport(handler)
+    provider = TemuBorgProvider(
+        executor,
+        client_factory=lambda: httpx.AsyncClient(
+            transport=transport, follow_redirects=False, trust_env=False
+        ),
+    )
+    with patch(
+        "bridge.orchestrator.temu_borg_provider.get_temu_borg_api_key",
+        return_value=("gateway-test-key", "runtime_keyring"),
+    ):
+        events = [
+            ev
+            async for ev in provider.stream_turn(
+                model="swarm-qwen",
+                messages=[{"role": "user", "content": "ping"}],
+            )
+        ]
+
+    assert seen_auth == ["Bearer gateway-test-key"]
+    assert [e["type"] for e in events] == ["text_delta", "done"]
+    assert events[-1]["provider"] == "temu-borg"
+    assert events[-1]["model"] == "swarm-qwen"
+
+
+@pytest.mark.asyncio
+async def test_router_lists_temu_borg_models_and_streams(tmp_path: Path) -> None:
+    executor, _, _, safety = _make_executor(tmp_path)
+    router = OrchestratorRouter(
+        base_config=executor.effective_config(),
+        safety_state=safety,
+        registry=create_default_registry(),
+        memory=MemoryService(tmp_path / "mem.db"),
+        actions=ControlledActionController(
+            tmp_path / "actions.db",
+            config=executor.effective_config(),
+        ),
+    )
+    models = await router.list_models()
+    assert models["temu_borg"]["status"] == "healthy"
+    assert models["temu_borg"]["loaded_models"][0]["id"] == "simulated-qwen-local"
+
+    async def _fake_turn(**_kwargs: Any) -> Any:
+        yield {"type": "text_delta", "text": "hello from swarm"}
+        yield {
+            "type": "done",
+            "provider": "temu-borg",
+            "model": "simulated-qwen-local",
+            "messages": [{"role": "assistant", "content": "hello from swarm"}],
+        }
+
+    router._temu_borg.stream_turn = _fake_turn  # type: ignore[method-assign]
+    events = [
+        ev
+        async for ev in router.stream_chat(
+            provider="temu-borg",
+            model="simulated-qwen-local",
+            message="Hi",
+        )
+    ]
+    assert events[0]["type"] == "session"
+    assert events[0]["provider"] == "temu-borg"
+    assert events[-1]["type"] == "done"
+    assert "messages" not in events[-1]
 
 
 @pytest.mark.asyncio

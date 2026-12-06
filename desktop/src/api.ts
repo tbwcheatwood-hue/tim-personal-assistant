@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type {
   ActionApproval,
+  AttachmentMeta,
+  AttachmentPreview,
   BridgeLifecycleEvent,
   BridgeStatus,
   ChatStreamEvent,
@@ -36,14 +38,38 @@ export const bridgeApi = {
     model: string;
     message: string;
     sessionId: string | null;
+    attachmentIds?: string[];
   }): Promise<void> =>
     invoke("send_chat_message", {
       requestId: params.requestId,
       provider: params.provider,
       model: params.model,
       message: params.message,
-      sessionId: params.sessionId
+      sessionId: params.sessionId,
+      attachmentIds: params.attachmentIds ?? []
     }),
+  stopChatStream: (requestId?: string | null): Promise<boolean> =>
+    invoke("stop_chat_stream", { requestId: requestId ?? null }),
+  pickAndStageAttachments: (): Promise<AttachmentMeta[]> =>
+    invoke("pick_and_stage_attachments"),
+  stageDroppedAttachments: (paths: string[]): Promise<AttachmentMeta[]> =>
+    invoke("stage_dropped_attachments", { paths }),
+  stagePastedAttachment: (params: {
+    filename: string;
+    mimeType?: string | null;
+    dataBase64: string;
+  }): Promise<AttachmentMeta> =>
+    invoke("stage_pasted_attachment", {
+      filename: params.filename,
+      mimeType: params.mimeType ?? null,
+      dataBase64: params.dataBase64
+    }),
+  getAttachmentPreview: (attachmentId: string): Promise<AttachmentPreview> =>
+    invoke("get_attachment_preview", { attachmentId }),
+  removeAttachment: (attachmentId: string): Promise<{ removed: boolean }> =>
+    invoke("remove_attachment", { attachmentId }),
+  clearAttachments: (): Promise<{ cleared_count: number }> =>
+    invoke("clear_attachments"),
   getMemoryProposals: (
     status = "pending"
   ): Promise<{ proposals: MemoryProposal[]; count: number }> =>

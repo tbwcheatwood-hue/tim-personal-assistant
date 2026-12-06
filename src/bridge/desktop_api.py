@@ -6,26 +6,34 @@ import argparse
 import asyncio
 import hmac
 import json
+import logging
 import os
 import sys
 import time
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
+from urllib.parse import unquote
 
 import uvicorn
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
-from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from bridge.actions import ActionDeniedError, ControlledActionController
 from bridge.adapters.homelab import load_homelab_allowlist
 from bridge.adapters.kayock_voice import KayockVoiceAdapter, validate_voice_id
 from bridge.adapters.registry import AdapterRegistry, create_default_registry
+from bridge.attachments import (
+    MAX_ATTACHMENT_BYTES,
+    MAX_ATTACHMENTS_PER_TURN,
+    AttachmentStore,
+)
 from bridge.audit import get_audit_logger, redact_text, redact_value
 from bridge.dashboard import collect_dashboard_status, is_valid_loopback_host_header
 from bridge.memory import MemoryService
@@ -57,6 +65,8 @@ from bridge.voice.tts import TTSService
 
 MAX_JSON_BODY_BYTES = 64 * 1024
 MIN_BEARER_TOKEN_LEN = 32
+SSE_KEEPALIVE_INTERVAL_SECONDS = 15.0
+_LOG = logging.getLogger(__name__)
 
 _SECURITY_HEADERS = {
     "X-Content-Type-Options": "nosniff",
@@ -104,8 +114,12 @@ class DesktopBridgeContext:
         self.memory = MemoryService(self.base_config.memory_db_path)
         self.stt = STTService(self.base_config)
         self.tts = TTSService(self.base_config)
+        self.attachments = AttachmentStore()
         self.voice_muted = False
         self.tts_consent = False
+        self.active_chat_cancels: dict[
+            str, tuple[asyncio.AbstractEventLoop, asyncio.Event]
+        ] = {}
         self._loop: asyncio.AbstractEventLoop | None = None
         actions_db_path = self.base_config.memory_db_path.parent / "actions.db"
         self.actions = ControlledActionController(
@@ -120,6 +134,8 @@ class DesktopBridgeContext:
             memory=self.memory,
             actions=self.actions,
             tts=self.tts,
+            attachments=self.attachments,
+            stt=self.stt,
         )
 
     def resolved_allowlist_path(self) -> Path:
@@ -190,8 +206,66 @@ async def _read_bounded_json(request: Request) -> dict[str, Any]:
 
 
 def _sse_frame(event_name: str, payload: dict[str, Any]) -> str:
-    data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False)
+    data = json.dumps(payload, separators=(",", ":"), ensure_ascii=False, default=str)
     return f"event: {event_name}\ndata: {data}\n\n"
+
+
+class _LoopbackAndAuthMiddleware:
+    """Pure ASGI loopback Host + Bearer token middleware without BaseHTTPMiddleware buffering."""
+
+    def __init__(self, app: ASGIApp, *, ctx: DesktopBridgeContext, audit: Any) -> None:
+        self.app = app
+        self.ctx = ctx
+        self.audit = audit
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        headers_raw: list[tuple[bytes, bytes]] = list(scope.get("headers", ()))
+        host_header: str | None = None
+        auth_header = ""
+        for key, val in headers_raw:
+            lower_key = key.lower()
+            if lower_key == b"host" and host_header is None:
+                host_header = val.decode("latin-1")
+            elif lower_key == b"authorization" and not auth_header:
+                auth_header = val.decode("latin-1")
+
+        if not is_valid_loopback_host_header(host_header):
+            self.audit.record(
+                "desktop_api.security",
+                outcome="forbidden_host",
+                details={"host": redact_text(str(host_header or "")[:64])},
+            )
+            resp = _json_response({"error": "Forbidden Host header"}, status_code=403)
+            await resp(scope, receive, send)
+            return
+
+        if not auth_header.startswith("Bearer "):
+            resp = _json_response({"error": "Unauthorized"}, status_code=401)
+            await resp(scope, receive, send)
+            return
+        supplied_token = auth_header[7:].strip()
+        if not hmac.compare_digest(supplied_token, self.ctx.bearer_token):
+            self.audit.record("desktop_api.security", outcome="unauthorized")
+            resp = _json_response({"error": "Unauthorized"}, status_code=401)
+            await resp(scope, receive, send)
+            return
+
+        async def _send_with_security_headers(message: Message) -> None:
+            if message.get("type") == "http.response.start":
+                raw_headers = list(message.get("headers", []))
+                present = {k.lower() for k, _ in raw_headers}
+                for hdr_name, hdr_val in _SECURITY_HEADERS.items():
+                    key_bytes = hdr_name.lower().encode("latin-1")
+                    if key_bytes not in present:
+                        raw_headers.append((key_bytes, hdr_val.encode("latin-1")))
+                message["headers"] = raw_headers
+            await send(message)
+
+        await self.app(scope, receive, _send_with_security_headers)
 
 
 def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
@@ -230,22 +304,111 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
         model = str(body.get("model", ""))
         message = body.get("message", "")
         session_id = body.get("session_id")
+        raw_att_ids = body.get("attachment_ids")
+        raw_req_id = body.get("request_id")
+        req_key = (
+            raw_req_id.strip()[:64]
+            if isinstance(raw_req_id, str) and raw_req_id.strip()
+            else f"srv_{time.monotonic_ns()}"
+        )
         if session_id is not None and not isinstance(session_id, str):
             return _json_response({"error": "session_id must be a string"}, status_code=400)
-        if not isinstance(message, str) or not message.strip():
+        att_ids: list[str] = []
+        if raw_att_ids is not None:
+            if not isinstance(raw_att_ids, list) or len(raw_att_ids) > MAX_ATTACHMENTS_PER_TURN:
+                return _json_response(
+                    {
+                        "error": (
+                            f"attachment_ids must list at most {MAX_ATTACHMENTS_PER_TURN} IDs"
+                        )
+                    },
+                    status_code=400,
+                )
+            for item in raw_att_ids:
+                if not isinstance(item, str) or not item.strip():
+                    return _json_response(
+                        {"error": "Each attachment_id must be a non-empty string"},
+                        status_code=400,
+                    )
+                att_ids.append(item.strip()[:64])
+        if not isinstance(message, str) or (not message.strip() and not att_ids):
             return _json_response(
                 {"error": "message must be a non-empty string"}, status_code=400
             )
+        normalized_msg = message if message.strip() else "Please inspect the attached file(s)."
+
+        cancel_loop = asyncio.get_running_loop()
+        cancel_event = asyncio.Event()
+        ctx.active_chat_cancels[req_key] = (cancel_loop, cancel_event)
 
         async def _event_gen() -> AsyncIterator[str]:
-            async for event in ctx.router.stream_chat(
+            stream = ctx.router.stream_chat(
                 provider=provider,
                 model=model,
-                message=message,
+                message=normalized_msg,
                 session_id=session_id,
-            ):
-                ev_type = str(event.get("type", "message"))
-                yield _sse_frame(ev_type, event)
+                attachment_ids=att_ids or None,
+            )
+
+            async def _next_event() -> dict[str, Any]:
+                return await stream.__anext__()
+
+            next_task: asyncio.Task[dict[str, Any]] | None = None
+            cancel_task: asyncio.Task[bool] = asyncio.create_task(cancel_event.wait())
+            try:
+                while True:
+                    if next_task is None:
+                        next_task = asyncio.create_task(_next_event())
+                    done, _ = await asyncio.wait(
+                        {next_task, cancel_task},
+                        timeout=SSE_KEEPALIVE_INTERVAL_SECONDS,
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if cancel_task in done:
+                        yield _sse_frame("stopped", {"type": "stopped", "request_id": req_key})
+                        break
+                    if not done:
+                        yield ": keepalive\n\n"
+                        continue
+                    try:
+                        event = next_task.result()
+                    except StopAsyncIteration:
+                        next_task = None
+                        break
+                    next_task = None
+                    ev_type = str(event.get("type", "message"))
+                    yield _sse_frame(ev_type, event)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                err = redact_text(f"Chat stream failed: {type(exc).__name__}: {exc}")
+                audit.record(
+                    "desktop_api.chat_stream",
+                    outcome="error",
+                    actor="operator",
+                    details={"provider": provider, "error": err},
+                )
+                yield _sse_frame("error", {"type": "error", "error": err})
+            finally:
+                ctx.active_chat_cancels.pop(req_key, None)
+                if not cancel_task.done():
+                    cancel_task.cancel()
+                    try:
+                        await cancel_task
+                    except (asyncio.CancelledError, Exception) as exc:
+                        _LOG.debug("Cancelled cancel-wait task cleanup: %s", type(exc).__name__)
+                if next_task is not None and not next_task.done():
+                    next_task.cancel()
+                    try:
+                        await next_task
+                    except (asyncio.CancelledError, StopAsyncIteration, Exception) as exc:
+                        _LOG.debug("Cancelled SSE task cleanup: %s", type(exc).__name__)
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    try:
+                        await aclose()
+                    except Exception as exc:
+                        _LOG.debug("Error closing chat stream: %s", type(exc).__name__)
 
         return StreamingResponse(
             _event_gen(),
@@ -255,6 +418,82 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
                 "X-Accel-Buffering": "no",
             },
         )
+
+    async def chat_stop(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+        req_id = body.get("request_id")
+        cur_loop = asyncio.get_running_loop()
+        cancelled = 0
+
+        def _signal_entry(entry: tuple[asyncio.AbstractEventLoop, asyncio.Event]) -> None:
+            target_loop, ev = entry
+            if target_loop is cur_loop:
+                ev.set()
+            else:
+                target_loop.call_soon_threadsafe(ev.set)
+
+        if isinstance(req_id, str) and req_id.strip():
+            entry = ctx.active_chat_cancels.get(req_id.strip()[:64])
+            if entry is not None:
+                _signal_entry(entry)
+                cancelled = 1
+        else:
+            for entry in list(ctx.active_chat_cancels.values()):
+                _signal_entry(entry)
+                cancelled += 1
+
+        audit.record(
+            "desktop_api.chat_stop",
+            outcome="stopped",
+            actor="operator",
+            details={"cancelled_count": cancelled},
+        )
+        return _json_response({"stopped": cancelled > 0, "cancelled_count": cancelled})
+
+    async def attachment_upload(request: Request) -> Response:
+        chunks: list[bytes] = []
+        total = 0
+        async for chunk in request.stream():
+            total += len(chunk)
+            if total > MAX_ATTACHMENT_BYTES:
+                return _json_response(
+                    {
+                        "error": (
+                            f"Attachment exceeds {MAX_ATTACHMENT_BYTES // (1024 * 1024)} MiB limit"
+                        )
+                    },
+                    status_code=413,
+                )
+            chunks.append(chunk)
+        raw_filename = unquote(request.headers.get("x-attachment-filename", "attachment.bin"))
+        mime_hint = request.headers.get("x-attachment-mime")
+        try:
+            meta = await ctx.attachments.stage_bytes(
+                filename=raw_filename,
+                data=b"".join(chunks),
+                mime_hint=mime_hint,
+            )
+            return _json_response(meta)
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def attachment_preview(request: Request) -> Response:
+        att_id = str(request.path_params.get("attachment_id", "")).strip()
+        preview = ctx.attachments.get_preview(att_id)
+        if preview is None:
+            return _json_response({"error": "Attachment not found"}, status_code=404)
+        return _json_response(preview)
+
+    async def attachment_delete(request: Request) -> Response:
+        att_id = str(request.path_params.get("attachment_id", "")).strip()
+        return _json_response({"removed": ctx.attachments.remove(att_id)})
+
+    async def attachments_clear(_request: Request) -> Response:
+        return _json_response({"cleared_count": ctx.attachments.clear()})
 
     async def list_memory_proposals(request: Request) -> Response:
         status_filter = request.query_params.get("status", "pending").strip().lower()
@@ -836,6 +1075,11 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
         Route("/api/status", status, methods=["GET"]),
         Route("/api/models", models, methods=["GET"]),
         Route("/api/chat/stream", chat_stream, methods=["POST"]),
+        Route("/api/chat/stop", chat_stop, methods=["POST"]),
+        Route("/api/attachments/upload", attachment_upload, methods=["POST"]),
+        Route("/api/attachments/clear", attachments_clear, methods=["POST"]),
+        Route("/api/attachments/{attachment_id}/preview", attachment_preview, methods=["GET"]),
+        Route("/api/attachments/{attachment_id}", attachment_delete, methods=["DELETE"]),
         Route("/api/memory/proposals", list_memory_proposals, methods=["GET"]),
         Route(
             "/api/memory/proposals/{proposal_id}/approve",
@@ -881,31 +1125,17 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
         Route("/api/settings/allowlist", save_allowlist_route, methods=["POST"]),
     ]
 
-    async def loopback_and_auth_dispatch(request: Request, call_next: Any) -> Response:
-        if not is_valid_loopback_host_header(request.headers.get("host")):
-            audit.record(
-                "desktop_api.security",
-                outcome="forbidden_host",
-                details={"host": redact_text(str(request.headers.get("host", ""))[:64])},
-            )
-            return _json_response({"error": "Forbidden Host header"}, status_code=403)
-
-        auth_header = request.headers.get("authorization", "")
-        if not auth_header.startswith("Bearer "):
-            return _json_response({"error": "Unauthorized"}, status_code=401)
-        supplied_token = auth_header[7:].strip()
-        if not hmac.compare_digest(supplied_token, ctx.bearer_token):
-            audit.record("desktop_api.security", outcome="unauthorized")
-            return _json_response({"error": "Unauthorized"}, status_code=401)
-
-        response: Response = await call_next(request)
-        for k, v in _SECURITY_HEADERS.items():
-            response.headers.setdefault(k, v)
-        return response
+    @asynccontextmanager
+    async def _lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            ctx.attachments.cleanup()
 
     return Starlette(
         routes=routes,
-        middleware=[Middleware(BaseHTTPMiddleware, dispatch=loopback_and_auth_dispatch)],
+        middleware=[Middleware(_LoopbackAndAuthMiddleware, ctx=ctx, audit=audit)],
+        lifespan=_lifespan,
     )
 
 

@@ -1,10 +1,13 @@
-use crate::bridge::BridgeManager;
+use crate::bridge::{BridgeManager, MAX_ATTACHMENT_BYTES};
 use crate::secrets::{self, SecretStatus};
 use crate::shortcuts::{self, ShortcutCreateResult, ShortcutStatus};
+use base64::Engine as _;
 use reqwest::Method;
 use serde_json::{json, Value};
+use std::path::Path;
 use std::sync::Arc;
 use tauri::{AppHandle, State};
+use tauri_plugin_dialog::DialogExt;
 
 fn validate_safe_id(id: &str) -> Result<&str, String> {
     let trimmed = id.trim();
@@ -69,6 +72,7 @@ pub async fn send_chat_message(
     model: String,
     message: String,
     session_id: Option<String>,
+    attachment_ids: Option<Vec<String>>,
 ) -> Result<(), String> {
     let safe_req = validate_safe_id(&request_id)?;
     let norm_provider = provider.trim().to_ascii_lowercase();
@@ -76,18 +80,42 @@ pub async fn send_chat_message(
         return Err("Unsupported provider".to_string());
     }
     let safe_model = validate_bounded_text(&model, "model", 1, 256)?;
-    let safe_message = validate_bounded_text(&message, "message", 1, 16_384)?;
+    let mut safe_atts: Vec<String> = Vec::new();
+    if let Some(ids) = attachment_ids {
+        if ids.len() > 10 {
+            return Err("Too many attachments (max 10 per message)".to_string());
+        }
+        for raw_id in ids {
+            safe_atts.push(validate_safe_id(&raw_id)?.to_string());
+        }
+    }
+    let min_msg_len = if safe_atts.is_empty() { 1 } else { 0 };
+    let safe_message = validate_bounded_text(&message, "message", min_msg_len, 16_384)?;
     let safe_session = match session_id {
         Some(ref s) if !s.trim().is_empty() => Some(validate_safe_id(s)?.to_string()),
         _ => None,
     };
     let payload = json!({
+        "request_id": safe_req,
         "provider": norm_provider,
         "model": safe_model,
         "message": safe_message,
         "session_id": safe_session,
+        "attachment_ids": safe_atts,
     });
     bridge.stream_chat(&app, safe_req, payload).await
+}
+
+#[tauri::command]
+pub async fn stop_chat_stream(
+    bridge: State<'_, Arc<BridgeManager>>,
+    request_id: Option<String>,
+) -> Result<bool, String> {
+    let safe_req = match request_id {
+        Some(ref r) if !r.trim().is_empty() => Some(validate_safe_id(r)?.to_string()),
+        _ => None,
+    };
+    Ok(bridge.stop_chat_stream(safe_req.as_deref()).await)
 }
 
 #[tauri::command]
@@ -496,6 +524,138 @@ pub async fn kayock_voice_preview_speak(
             Some(Value::Object(body)),
             65,
         )
+        .await
+}
+
+#[tauri::command]
+pub async fn pick_and_stage_attachments(
+    app: AppHandle,
+    bridge: State<'_, Arc<BridgeManager>>,
+) -> Result<Vec<Value>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    app.dialog().file().pick_files(move |files| {
+        let _ = tx.send(files);
+    });
+    let chosen = rx
+        .await
+        .map_err(|_| "File dialog closed unexpectedly".to_string())?;
+    let Some(file_paths) = chosen else {
+        return Ok(Vec::new());
+    };
+    let mut results = Vec::new();
+    for fp in file_paths.into_iter().take(10) {
+        let path = fp
+            .into_path()
+            .map_err(|_| "Unsupported non-filesystem file URI".to_string())?;
+        let meta = tokio::fs::metadata(&path)
+            .await
+            .map_err(|e| format!("Failed inspecting file metadata: {e}"))?;
+        if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+            return Err(format!(
+                "Selected file exceeds {} MiB limit",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        }
+        let filename = path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment.bin".to_string());
+        let bytes = tokio::fs::read(&path)
+            .await
+            .map_err(|e| format!("Failed reading selected file: {e}"))?;
+        results.push(bridge.upload_attachment_bytes(&filename, None, bytes).await?);
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn stage_dropped_attachments(
+    bridge: State<'_, Arc<BridgeManager>>,
+    paths: Vec<String>,
+) -> Result<Vec<Value>, String> {
+    if paths.len() > 10 {
+        return Err("Cannot drop more than 10 files at once".to_string());
+    }
+    let mut results = Vec::new();
+    for raw_path in paths {
+        let trimmed = raw_path.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let allowed_path = bridge
+            .take_allowed_dropped_path(Path::new(trimmed))
+            .await
+            .ok_or_else(|| {
+                "Dropped path was not authorized by OS drag-and-drop event".to_string()
+            })?;
+        let meta = tokio::fs::metadata(&allowed_path)
+            .await
+            .map_err(|e| format!("Failed inspecting dropped file: {e}"))?;
+        if !meta.is_file() {
+            continue;
+        }
+        if meta.len() > MAX_ATTACHMENT_BYTES as u64 {
+            return Err(format!(
+                "Dropped file exceeds {} MiB limit",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        }
+        let filename = allowed_path
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment.bin".to_string());
+        let bytes = tokio::fs::read(&allowed_path)
+            .await
+            .map_err(|e| format!("Failed reading dropped file: {e}"))?;
+        results.push(bridge.upload_attachment_bytes(&filename, None, bytes).await?);
+    }
+    Ok(results)
+}
+
+#[tauri::command]
+pub async fn stage_pasted_attachment(
+    bridge: State<'_, Arc<BridgeManager>>,
+    filename: String,
+    mime_type: Option<String>,
+    data_base64: String,
+) -> Result<Value, String> {
+    let safe_name = validate_bounded_text(&filename, "filename", 1, 160)?;
+    let trimmed_b64 = data_base64.trim();
+    if trimmed_b64.len() > 28 * 1024 * 1024 {
+        return Err("Pasted attachment exceeds size limit".to_string());
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed_b64)
+        .map_err(|e| format!("Invalid base64 pasted attachment: {e}"))?;
+    bridge
+        .upload_attachment_bytes(&safe_name, mime_type.as_deref(), decoded)
+        .await
+}
+
+#[tauri::command]
+pub async fn get_attachment_preview(
+    bridge: State<'_, Arc<BridgeManager>>,
+    attachment_id: String,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_id(&attachment_id)?;
+    let path = format!("/api/attachments/{safe_id}/preview");
+    bridge.request_json(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn remove_attachment(
+    bridge: State<'_, Arc<BridgeManager>>,
+    attachment_id: String,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_id(&attachment_id)?;
+    let path = format!("/api/attachments/{safe_id}");
+    bridge.request_json(Method::DELETE, &path, None).await
+}
+
+#[tauri::command]
+pub async fn clear_attachments(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge
+        .request_json(Method::POST, "/api/attachments/clear", Some(json!({})))
         .await
 }
 

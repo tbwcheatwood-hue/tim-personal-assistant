@@ -3,6 +3,8 @@ use rand::RngCore;
 use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
@@ -10,10 +12,23 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
-use tokio::sync::{Mutex, RwLock};
+use tokio::sync::{oneshot, Mutex, RwLock};
 
 const MAX_AUTO_RESTARTS: u32 = 3;
 const MAX_SSE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+
+fn percent_encode_ascii_header(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
 
 #[derive(Debug, Clone)]
 pub struct BridgeEndpoint {
@@ -41,6 +56,49 @@ pub struct BridgeManager {
     process: Arc<Mutex<ProcessState>>,
     lifecycle_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
+    active_chat_streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
+    allowed_dropped_paths: Arc<Mutex<HashSet<PathBuf>>>,
+}
+
+fn format_reqwest_error(err: &reqwest::Error) -> String {
+    let mut msg = err.to_string();
+    let mut causes: Vec<String> = Vec::new();
+    let mut cur: Option<&(dyn Error + 'static)> = err.source();
+    while let Some(src) = cur {
+        causes.push(src.to_string());
+        cur = src.source();
+    }
+    if !causes.is_empty() {
+        msg.push_str(" (cause: ");
+        msg.push_str(&causes.join(": "));
+        msg.push(')');
+    }
+    if err.is_timeout() && !msg.to_ascii_lowercase().contains("timed out") {
+        msg.push_str(" [timed out]");
+    }
+    msg
+}
+
+fn emit_sse_frame(app: &AppHandle, request_id: &str, frame: &str) {
+    let mut data_lines: Vec<&str> = Vec::new();
+    for line in frame.lines() {
+        if let Some(rest) = line.strip_prefix("data:") {
+            data_lines.push(rest.trim_start());
+        }
+    }
+    if data_lines.is_empty() {
+        return;
+    }
+    let raw_json = data_lines.join("\n");
+    if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_json) {
+        if let Some(obj) = parsed.as_object_mut() {
+            obj.insert(
+                "request_id".to_string(),
+                Value::String(request_id.to_string()),
+            );
+        }
+        let _ = app.emit("chat-event", parsed);
+    }
 }
 
 pub fn drain_sse_frames(buf: &mut Vec<u8>) -> Vec<String> {
@@ -134,6 +192,8 @@ impl BridgeManager {
             })),
             lifecycle_lock: Arc::new(Mutex::new(())),
             http,
+            active_chat_streams: Arc::new(Mutex::new(HashMap::new())),
+            allowed_dropped_paths: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -377,57 +437,221 @@ impl BridgeManager {
             .clone()
             .ok_or_else(|| "Bridge sidecar is not connected".to_string())?;
 
+        let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+        {
+            let mut active = self.active_chat_streams.lock().await;
+            active.insert(request_id.to_string(), cancel_tx);
+        }
+
         let url = format!("http://127.0.0.1:{}/api/chat/stream", ep.port);
-        let resp = self
+        let result: Result<(), String> = async {
+            let send_fut = tokio::time::timeout(
+                Duration::from_secs(30),
+                self.http
+                    .post(&url)
+                    .bearer_auth(&ep.token)
+                    .json(&payload)
+                    .send(),
+            );
+            let resp = tokio::select! {
+                biased;
+                _ = &mut cancel_rx => {
+                    let _ = app.emit(
+                        "chat-event",
+                        serde_json::json!({ "type": "stopped", "request_id": request_id }),
+                    );
+                    return Ok(());
+                }
+                res = send_fut => {
+                    res.map_err(|_| {
+                        "Chat stream timed out waiting for bridge headers (30s)".to_string()
+                    })?
+                    .map_err(|e| format!("Chat stream request failed: {}", format_reqwest_error(&e)))?
+                }
+            };
+
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(format!("Chat stream HTTP {status}: {text}"));
+            }
+
+            let mut stream = resp.bytes_stream();
+            let mut buffer: Vec<u8> = Vec::new();
+
+            loop {
+                let next_fut = tokio::time::timeout(Duration::from_secs(90), stream.next());
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = &mut cancel_rx => {
+                        let _ = app.emit(
+                            "chat-event",
+                            serde_json::json!({ "type": "stopped", "request_id": request_id }),
+                        );
+                        return Ok(());
+                    }
+                    next_res = next_fut => {
+                        next_res.map_err(|_| {
+                            "Chat stream timed out after 90s with no data from bridge".to_string()
+                        })?
+                    }
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+                let chunk = chunk_res
+                    .map_err(|e| format!("Stream read error: {}", format_reqwest_error(&e)))?;
+                if buffer.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
+                    return Err("Chat stream frame exceeded 2 MiB buffer limit".to_string());
+                }
+                buffer.extend_from_slice(&chunk);
+
+                for frame in drain_sse_frames(&mut buffer) {
+                    emit_sse_frame(app, request_id, &frame);
+                }
+            }
+
+            if !buffer.is_empty() {
+                let trailing = String::from_utf8_lossy(&buffer);
+                if trailing.contains("data:") {
+                    emit_sse_frame(app, request_id, &trailing);
+                }
+            }
+
+            Ok(())
+        }
+        .await;
+
+        {
+            let mut active = self.active_chat_streams.lock().await;
+            active.remove(request_id);
+        }
+        result
+    }
+
+    pub async fn stop_chat_stream(&self, request_id: Option<&str>) -> bool {
+        let senders: Vec<oneshot::Sender<()>> = {
+            let mut active = self.active_chat_streams.lock().await;
+            if let Some(id) = request_id {
+                active.remove(id).into_iter().collect()
+            } else {
+                active.drain().map(|(_, tx)| tx).collect()
+            }
+        };
+        let local_cancelled = !senders.is_empty();
+        for tx in senders {
+            let _ = tx.send(());
+        }
+
+        let remote_stopped = self
+            .request_json_with_timeout(
+                Method::POST,
+                "/api/chat/stop",
+                Some(serde_json::json!({ "request_id": request_id })),
+                2,
+            )
+            .await
+            .ok()
+            .and_then(|val| val.get("stopped").and_then(|v| v.as_bool()))
+            .unwrap_or(false);
+
+        local_cancelled || remote_stopped
+    }
+
+    pub async fn register_dropped_paths(&self, paths: Vec<PathBuf>) {
+        let mut guard = self.allowed_dropped_paths.lock().await;
+        for p in paths.into_iter().take(20) {
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                guard.insert(canon);
+            }
+            guard.insert(p);
+        }
+    }
+
+    pub async fn take_allowed_dropped_path(&self, path: &Path) -> Option<PathBuf> {
+        let canon = std::fs::canonicalize(path).ok();
+        let mut guard = self.allowed_dropped_paths.lock().await;
+        if guard.remove(path) {
+            if let Some(ref c) = canon {
+                guard.remove(c);
+            }
+            return Some(canon.unwrap_or_else(|| path.to_path_buf()));
+        }
+        if let Some(ref c) = canon {
+            if guard.remove(c) {
+                return Some(c.clone());
+            }
+        }
+        None
+    }
+
+    pub async fn upload_attachment_bytes(
+        &self,
+        filename: &str,
+        mime_hint: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<Value, String> {
+        if bytes.is_empty() {
+            return Err("Cannot attach an empty (0-byte) file".to_string());
+        }
+        if bytes.len() > MAX_ATTACHMENT_BYTES {
+            return Err(format!(
+                "Attachment exceeds {} MiB limit",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            ));
+        }
+        let ep = self
+            .endpoint
+            .read()
+            .await
+            .clone()
+            .ok_or_else(|| "Bridge sidecar is not connected".to_string())?;
+
+        let url = format!("http://127.0.0.1:{}/api/attachments/upload", ep.port);
+        let safe_name = filename.trim();
+        let encoded_name = percent_encode_ascii_header(if safe_name.is_empty() {
+            "attachment.bin"
+        } else {
+            safe_name
+        });
+
+        let mut req = self
             .http
             .post(&url)
             .bearer_auth(&ep.token)
-            .json(&payload)
-            .timeout(Duration::from_secs(180))
+            .header("Content-Type", "application/octet-stream")
+            .header("X-Attachment-Filename", encoded_name)
+            .timeout(Duration::from_secs(30))
+            .body(bytes);
+
+        if let Some(m) = mime_hint {
+            let trimmed = m.trim();
+            if !trimmed.is_empty() && trimmed.is_ascii() && !trimmed.contains(['\r', '\n']) {
+                req = req.header("X-Attachment-Mime", trimmed);
+            }
+        }
+
+        let resp = req
             .send()
             .await
-            .map_err(|e| format!("Chat stream request failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("Chat stream HTTP {status}: {text}"));
+            .map_err(|e| format!("Attachment upload failed: {}", format_reqwest_error(&e)))?;
+        let status = resp.status();
+        let text = resp
+            .text()
+            .await
+            .map_err(|e| format!("Failed reading attachment response: {e}"))?;
+        let parsed: Value = serde_json::from_str(&text).unwrap_or_else(|_| {
+            serde_json::json!({ "error": format!("Non-JSON response (HTTP {status})") })
+        });
+        if !status.is_success() {
+            let err_msg = parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| format!("Attachment upload HTTP {status}"));
+            return Err(err_msg);
         }
-
-        let mut stream = resp.bytes_stream();
-        let mut buffer: Vec<u8> = Vec::new();
-
-        while let Some(chunk_res) = stream.next().await {
-            let chunk = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
-            if buffer.len().saturating_add(chunk.len()) > MAX_SSE_BUFFER_BYTES {
-                return Err("Chat stream frame exceeded 2 MiB buffer limit".to_string());
-            }
-            buffer.extend_from_slice(&chunk);
-
-            for frame in drain_sse_frames(&mut buffer) {
-                let mut data_lines: Vec<&str> = Vec::new();
-                for line in frame.lines() {
-                    if let Some(rest) = line.strip_prefix("data:") {
-                        data_lines.push(rest.trim_start());
-                    }
-                }
-                if data_lines.is_empty() {
-                    continue;
-                }
-                let raw_json = data_lines.join("\n");
-                if let Ok(mut parsed) = serde_json::from_str::<Value>(&raw_json) {
-                    if let Some(obj) = parsed.as_object_mut() {
-                        obj.insert(
-                            "request_id".to_string(),
-                            Value::String(request_id.to_string()),
-                        );
-                    }
-                    let _ = app.emit("chat-event", parsed);
-                }
-            }
-        }
-
-        Ok(())
+        Ok(parsed)
     }
 
     pub async fn manual_restart(&self) -> Result<(), String> {
@@ -445,6 +669,12 @@ impl BridgeManager {
     }
 
     async fn shutdown_inner(&self, mark_stopping: bool) {
+        {
+            let mut active = self.active_chat_streams.lock().await;
+            for (_, tx) in active.drain() {
+                let _ = tx.send(());
+            }
+        }
         *self.endpoint.write().await = None;
         let mut proc_guard = self.process.lock().await;
         if mark_stopping {
@@ -625,5 +855,45 @@ mod tests {
         assert!(frames[0].contains("🚀"));
         assert!(!frames[0].contains('\u{FFFD}'));
         assert!(buf.is_empty());
+    }
+
+    #[test]
+    fn test_drain_sse_frames_skips_keepalive_comments() {
+        let raw = b": keepalive\n\nevent: done\ndata: {\"type\":\"done\"}\n\n";
+        let mut buf = raw.to_vec();
+        let frames = drain_sse_frames(&mut buf);
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0], ": keepalive");
+        assert!(frames[1].contains("data: {\"type\":\"done\"}"));
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_stop_chat_stream_triggers_cancel_channel() {
+        let mgr = BridgeManager::new().expect("manager");
+        let (tx, rx) = oneshot::channel::<()>();
+        {
+            let mut active = mgr.active_chat_streams.lock().await;
+            active.insert("req_test_1".to_string(), tx);
+        }
+        let stopped = mgr.stop_chat_stream(Some("req_test_1")).await;
+        assert!(stopped);
+        assert!(rx.await.is_ok());
+        assert!(mgr.active_chat_streams.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_dropped_path_allowlist_rejects_unregistered_paths() {
+        let mgr = BridgeManager::new().expect("manager");
+        let tmp = std::env::current_dir().expect("cwd");
+        assert!(mgr
+            .take_allowed_dropped_path(Path::new("/etc/passwd"))
+            .await
+            .is_none());
+
+        mgr.register_dropped_paths(vec![tmp.clone()]).await;
+        assert!(mgr.take_allowed_dropped_path(&tmp).await.is_some());
+        // Consumed after single stage call
+        assert!(mgr.take_allowed_dropped_path(&tmp).await.is_none());
     }
 }

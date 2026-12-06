@@ -111,6 +111,13 @@ export const CommandPalette: React.FC = React.memo(() => {
         run: () => void chatStore.stopPlayback()
       },
       {
+        id: "chat-hard-stop",
+        label: "Chat: Hard Stop Active Stream",
+        category: "Chat",
+        keywords: "stop abort cancel kill chat stream",
+        run: () => void chatStore.stopStreaming()
+      },
+      {
         id: "open-kayock-voice",
         label: "Open Kayock Voice Options",
         category: "Voice",
@@ -176,7 +183,21 @@ export const CommandPalette: React.FC = React.memo(() => {
       }
     }));
 
-    return [...base, ...geminiModels, ...localModels];
+    const temuModels = [
+      ...(models?.temu_borg?.loaded_models ?? []),
+      ...(models?.temu_borg?.available_models ?? [])
+    ].map((m) => ({
+      id: `model-temu-${m.id}`,
+      label: `Switch Model: Temu Borg / ${m.id}`,
+      category: "Models",
+      keywords: `temu borg swarm model switch ${m.id}`,
+      run: () => {
+        chatStore.selectModel("temu-borg", m.id);
+        layoutStore.setActiveTab("chat");
+      }
+    }));
+
+    return [...base, ...geminiModels, ...localModels, ...temuModels];
   }, [models, pendingTotal, readOnlyMode]);
 
   const filtered = useMemo(() => {

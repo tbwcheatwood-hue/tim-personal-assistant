@@ -410,6 +410,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 >
                   <option value="gemini">Gemini API</option>
                   <option value="lm-studio">LM Studio Local</option>
+                  <option value="temu-borg">Temu Borg Swarm</option>
                 </select>
               </label>
               <label className="settings-field">

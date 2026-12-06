@@ -72,6 +72,12 @@ code {
   flex-shrink: 0;
 }
 
+.titlebar-mark-flame {
+  color: var(--accent-highlight, #e07a3d);
+  flex-shrink: 0;
+  filter: drop-shadow(0 0 4px rgba(249, 115, 22, 0.45));
+}
+
 .titlebar-title {
   font-size: 0.78rem;
   font-weight: 700;
@@ -1156,4 +1162,195 @@ code {
   width: 100%;
   accent-color: var(--accent-primary);
   cursor: pointer;
+}
+
+.chat-composer-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.composer-attach-btn {
+  align-self: flex-end;
+  height: 2.35rem;
+  min-width: 2.35rem;
+  justify-content: center;
+}
+
+.attachment-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
+.attachment-strip-msg {
+  margin-bottom: 0.45rem;
+}
+
+.attachment-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  border-radius: 6px;
+  padding: 0.15rem 0.35rem;
+  max-width: 100%;
+}
+
+.attachment-chip-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  background: transparent;
+  border: 0;
+  color: var(--text-primary);
+  cursor: pointer;
+  padding: 0.1rem 0.2rem;
+  font-size: 0.78rem;
+  max-width: 280px;
+}
+
+.attachment-chip-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-thumb {
+  width: 1.25rem;
+  height: 1.25rem;
+  border-radius: 3px;
+  object-fit: cover;
+  flex-shrink: 0;
+}
+
+.attachment-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0.15rem;
+  border-radius: 4px;
+}
+
+.attachment-chip-remove:hover {
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.drop-overlay {
+  position: fixed;
+  inset: 0;
+  background: rgba(11, 12, 14, 0.72);
+  backdrop-filter: blur(2px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 60;
+  pointer-events: none;
+}
+
+.drop-overlay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 1.5rem 2rem;
+  border-radius: 12px;
+  border: 2px dashed var(--accent-primary);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  text-align: center;
+}
+
+.warning-banner {
+  border: 1px solid var(--accent-highlight);
+  background: rgba(200, 125, 85, 0.14);
+  color: var(--text-primary);
+  border-radius: 6px;
+  padding: 0.4rem 0.6rem;
+  font-size: 0.8rem;
+  margin-bottom: 0.45rem;
+}
+
+.attachment-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(11, 12, 14, 0.75);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 70;
+  padding: 1.25rem;
+}
+
+.attachment-modal {
+  width: min(760px, 100%);
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  padding: 1rem;
+  overflow: hidden;
+}
+
+.attachment-modal-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 0.75rem;
+}
+
+.attachment-modal-title {
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  min-width: 0;
+}
+
+.attachment-modal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+  overflow-y: auto;
+}
+
+.attachment-modal-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  flex-wrap: wrap;
+}
+
+.attachment-modal-image-wrap {
+  display: flex;
+  justify-content: center;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  padding: 0.5rem;
+}
+
+.attachment-modal-image {
+  max-width: 100%;
+  max-height: 45vh;
+  object-fit: contain;
+}
+
+.attachment-modal-pre {
+  margin: 0;
+  padding: 0.75rem;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 48vh;
+  overflow: auto;
 }

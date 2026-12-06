@@ -6,11 +6,12 @@ import json
 import socket
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from unittest.mock import patch
 
 import pytest
 
-from bridge.adapters.lm_studio import LMStudioAdapter
-from bridge.policy import BridgeConfig
+from bridge.adapters.lm_studio import INVENTORY_MIN_TIMEOUT_SECONDS, LMStudioAdapter
+from bridge.policy import BoundedHttpResult, BridgeConfig
 
 
 def _unused_loopback_port() -> int:
@@ -110,3 +111,32 @@ async def test_inventory_truncation_flag_type_validation_and_redaction() -> None
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+@pytest.mark.asyncio
+async def test_inventory_uses_extended_timeout_under_default_config() -> None:
+    """Ensure slow /api/v0/models inventory calls get >=10s headroom while short tests stay fast."""
+    seen_timeouts: list[float] = []
+
+    async def fake_get(
+        url: str, *, timeout_seconds: float, max_bytes: int
+    ) -> BoundedHttpResult:
+        seen_timeouts.append(timeout_seconds)
+        return BoundedHttpResult(
+            status="healthy",
+            http_status=200,
+            latency_ms=10.0,
+            payload={"data": []},
+            error=None,
+        )
+
+    with patch("bridge.adapters.lm_studio.bounded_http_get_json", side_effect=fake_get):
+        default_adapter = LMStudioAdapter(BridgeConfig(mode="live"))
+        inv_default = await default_adapter.get_model_inventory()
+        assert inv_default["status"] == "healthy"
+
+        short_adapter = LMStudioAdapter(BridgeConfig(mode="live", timeout_seconds=0.5))
+        inv_short = await short_adapter.get_model_inventory()
+        assert inv_short["status"] == "healthy"
+
+    assert seen_timeouts == [INVENTORY_MIN_TIMEOUT_SECONDS, 0.5]

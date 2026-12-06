@@ -56,6 +56,9 @@ def test_settings_store_0600_validation_and_secret_rejection(tmp_path: Path) -> 
         }
     )
     assert saved.default_provider == "lm-studio"
+    temu_default = store.save({"default_provider": "temu-borg"})
+    assert temu_default.default_provider == "temu-borg"
+    store.save({"default_provider": "lm-studio"})
     assert saved.temu_borg_base_url == "http://100.92.78.28:8080"
     assert saved.approval_ttl_seconds == 180
     assert saved.disabled_adapters == ["voice"]

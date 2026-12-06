@@ -11,14 +11,32 @@ use tauri::{Emitter, RunEvent};
 pub fn run() {
     let manager = Arc::new(BridgeManager::new().expect("failed to initialize bridge manager"));
     let setup_mgr = Arc::clone(&manager);
+    let drop_mgr = Arc::clone(&manager);
     let exit_mgr = Arc::clone(&manager);
 
     let app = tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(manager)
+        .on_window_event(move |_window, event| {
+            if let tauri::WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                let mgr = Arc::clone(&drop_mgr);
+                let dropped = paths.clone();
+                tauri::async_runtime::spawn(async move {
+                    mgr.register_dropped_paths(dropped).await;
+                });
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             commands::get_bridge_status,
             commands::get_models,
             commands::send_chat_message,
+            commands::stop_chat_stream,
+            commands::pick_and_stage_attachments,
+            commands::stage_dropped_attachments,
+            commands::stage_pasted_attachment,
+            commands::get_attachment_preview,
+            commands::remove_attachment,
+            commands::clear_attachments,
             commands::get_memory_proposals,
             commands::decide_memory_proposal,
             commands::get_action_approvals,

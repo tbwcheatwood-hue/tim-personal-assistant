@@ -25,6 +25,13 @@ const mocks = vi.hoisted(() => ({
   getSafetyState: vi.fn(),
   updateSafetyState: vi.fn(),
   sendChatMessage: vi.fn(),
+  stopChatStream: vi.fn(),
+  pickAndStageAttachments: vi.fn(),
+  stageDroppedAttachments: vi.fn(),
+  stagePastedAttachment: vi.fn(),
+  getAttachmentPreview: vi.fn(),
+  removeAttachment: vi.fn(),
+  clearAttachments: vi.fn(),
   decideMemoryProposal: vi.fn(),
   approveAndExecuteAction: vi.fn(),
   rejectAction: vi.fn(),
@@ -318,6 +325,9 @@ describe("UI & UX Overhaul Requirements", () => {
       special_voices_count: 0,
       error: null
     });
+    mocks.stopChatStream.mockResolvedValue(true);
+    mocks.clearAttachments.mockResolvedValue({ cleared_count: 0 });
+    mocks.removeAttachment.mockResolvedValue({ removed: true });
     mocks.checkShortcutStatus.mockResolvedValue({
       platform: "linux",
       app_menu_path: "/tmp/app.desktop",
@@ -663,5 +673,161 @@ describe("UI & UX Overhaul Requirements", () => {
     fireEvent.change(palInput, { target: { value: "Open Kayock Voice" } });
     fireEvent.keyDown(palInput, { key: "Enter" });
     expect(await screen.findByTestId("kayock-voice-menu")).toBeInTheDocument();
+  });
+
+  it("supports hard-stopping an active chat stream and ignores stale trailing chunks", async () => {
+    let resolvePendingSend: (() => void) | null = null;
+    let capturedRequestId = "";
+    mocks.sendChatMessage.mockImplementation(
+      (params: { requestId: string }) =>
+        new Promise<void>((resolve) => {
+          capturedRequestId = params.requestId;
+          resolvePendingSend = resolve;
+        })
+    );
+
+    render(<App />);
+    const input = await screen.findByLabelText("Message input");
+    fireEvent.change(input, { target: { value: "Long running request" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+    const stopBtn = await screen.findByTestId("stop-chat-btn");
+    expect(stopBtn).toBeInTheDocument();
+    expect(capturedRequestId).toBeTruthy();
+
+    act(() => {
+      chatStore.handleChatEvent({
+        request_id: capturedRequestId,
+        type: "text_delta",
+        text: "Partial reply"
+      });
+    });
+
+    fireEvent.click(stopBtn);
+    await waitFor(() =>
+      expect(mocks.stopChatStream).toHaveBeenCalledWith(capturedRequestId)
+    );
+    expect(screen.queryByTestId("stop-chat-btn")).not.toBeInTheDocument();
+    expect(screen.getByTestId("message-stopped-badge")).toHaveTextContent("stopped");
+
+    // Late chunks for the stopped request must be ignored; resolving send must not error
+    act(() => {
+      chatStore.handleChatEvent({
+        request_id: capturedRequestId,
+        type: "text_delta",
+        text: " STALE_AFTER_STOP"
+      });
+      resolvePendingSend?.();
+    });
+    expect(screen.getByText("Partial reply")).toBeInTheDocument();
+    expect(screen.queryByText(/STALE_AFTER_STOP/)).not.toBeInTheDocument();
+  });
+
+  it("supports picking, pasting, previewing, removing, and sending attachments with warnings", async () => {
+    mocks.pickAndStageAttachments.mockResolvedValueOnce([
+      {
+        id: "att_code_1",
+        filename: "app.py",
+        size_bytes: 42,
+        sha256: "abcdef1234567890",
+        mime_type: "text/x-python",
+        category: "text",
+        status: "ready",
+        truncated: false,
+        estimated_tokens: 11,
+        warning: null,
+        error: null,
+        thumbnail_data_url: null
+      }
+    ]);
+    mocks.getAttachmentPreview.mockResolvedValueOnce({
+      id: "att_code_1",
+      filename: "app.py",
+      size_bytes: 42,
+      sha256: "abcdef1234567890",
+      mime_type: "text/x-python",
+      category: "text",
+      status: "ready",
+      truncated: false,
+      estimated_tokens: 11,
+      text_preview: "print('hello attachment')",
+      image_data_url: null
+    });
+    mocks.stagePastedAttachment.mockResolvedValueOnce({
+      id: "att_img_2",
+      filename: "clipboard.png",
+      size_bytes: 120,
+      sha256: "9999888877776666",
+      mime_type: "image/png",
+      category: "image",
+      status: "ready",
+      truncated: false,
+      estimated_tokens: 258,
+      thumbnail_data_url: "data:image/png;base64,AA=="
+    });
+    let capturedRequestId = "";
+    mocks.sendChatMessage.mockImplementationOnce(
+      async (params: { requestId: string; attachmentIds?: string[] }) => {
+        capturedRequestId = params.requestId;
+      }
+    );
+
+    render(<App />);
+    const attachBtn = await screen.findByTestId("attach-files-btn");
+    fireEvent.click(attachBtn);
+
+    const codeChip = await screen.findByTestId("attachment-chip-att_code_1");
+    expect(codeChip).toHaveTextContent("app.py");
+
+    // Click chip -> opens preview modal
+    fireEvent.click(codeChip.querySelector(".attachment-chip-main") as HTMLElement);
+    const modal = await screen.findByTestId("attachment-preview-modal");
+    expect(modal).toBeInTheDocument();
+    expect(await screen.findByTestId("attachment-preview-text")).toHaveTextContent(
+      "print('hello attachment')"
+    );
+    fireEvent.click(screen.getByTestId("close-attachment-preview-btn"));
+    expect(screen.queryByTestId("attachment-preview-modal")).not.toBeInTheDocument();
+
+    // Paste image -> creates image chip
+    const pastedBytes = new Uint8Array([0x89, 0x50, 0x4e, 0x47]);
+    const pastedFile = new File([pastedBytes], "clipboard.png", { type: "image/png" });
+    Object.defineProperty(pastedFile, "arrayBuffer", {
+      value: async () => pastedBytes.buffer
+    });
+    const input = screen.getByLabelText("Message input");
+    fireEvent.paste(input, { clipboardData: { files: [pastedFile] } });
+    expect(await screen.findByTestId("attachment-chip-att_img_2")).toHaveTextContent("clipboard.png");
+
+    // Remove first chip -> only image chip remains
+    fireEvent.click(screen.getByTestId("remove-attachment-att_code_1"));
+    expect(mocks.removeAttachment).toHaveBeenCalledWith("att_code_1");
+    expect(screen.queryByTestId("attachment-chip-att_code_1")).not.toBeInTheDocument();
+
+    // Send with empty draft (attachment only)
+    const sendBtn = screen.getByRole("button", { name: "Send" });
+    expect(sendBtn).not.toBeDisabled();
+    fireEvent.click(sendBtn);
+
+    await waitFor(() =>
+      expect(mocks.sendChatMessage).toHaveBeenCalledWith(
+        expect.objectContaining({
+          attachmentIds: ["att_img_2"]
+        })
+      )
+    );
+    expect(screen.queryByTestId("attachment-chip-strip")).not.toBeInTheDocument();
+    expect(screen.getByTestId("message-attachments")).toHaveTextContent("clipboard.png");
+
+    act(() => {
+      chatStore.handleChatEvent({
+        request_id: capturedRequestId,
+        type: "warning",
+        warning: "Active LM Studio model does not report vision support."
+      });
+    });
+    expect(screen.getByTestId("message-warning-banner")).toHaveTextContent(
+      "does not report vision support"
+    );
   });
 });

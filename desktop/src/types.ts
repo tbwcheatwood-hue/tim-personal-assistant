@@ -1,4 +1,4 @@
-export type ProviderId = "gemini" | "lm-studio";
+export type ProviderId = "gemini" | "lm-studio" | "temu-borg";
 
 export interface AdapterStatus {
   service_id: string;
@@ -65,6 +65,13 @@ export interface LMStudioModelInfo {
   loaded_context_length?: number | null;
 }
 
+export interface TemuBorgModelInfo {
+  id: string;
+  state?: string;
+  owned_by?: string | null;
+  tool_calling?: boolean | null;
+}
+
 export interface ModelsResponse {
   gemini: {
     configured: boolean;
@@ -77,6 +84,13 @@ export interface ModelsResponse {
     error: string | null;
     loaded_models: LMStudioModelInfo[];
     available_models: LMStudioModelInfo[];
+  };
+  temu_borg?: {
+    status: string;
+    error: string | null;
+    key_configured?: boolean;
+    loaded_models: TemuBorgModelInfo[];
+    available_models: TemuBorgModelInfo[];
   };
 }
 
@@ -124,6 +138,32 @@ export interface ChatToolTrace {
   status_indicator?: "live" | "stale" | "simulated" | "unavailable";
 }
 
+export type AttachmentStatus = "parsing" | "ready" | "truncated" | "unsupported" | "error";
+
+export interface AttachmentMeta {
+  id: string;
+  filename: string;
+  size_bytes: number;
+  sha256: string;
+  mime_type: string;
+  category: "text" | "document" | "image" | "audio" | "archive" | "binary";
+  status: AttachmentStatus;
+  truncated: boolean;
+  estimated_tokens: number;
+  page_count?: number | null;
+  width?: number | null;
+  height?: number | null;
+  warning?: string | null;
+  error?: string | null;
+  thumbnail_data_url?: string | null;
+  created_at?: string;
+}
+
+export interface AttachmentPreview extends AttachmentMeta {
+  text_preview: string;
+  image_data_url: string | null;
+}
+
 export interface ChatMessage {
   id: string;
   role: "user" | "assistant";
@@ -131,8 +171,11 @@ export interface ChatMessage {
   provider?: ProviderId;
   model?: string;
   tools: ChatToolTrace[];
+  attachments?: AttachmentMeta[];
+  warnings?: string[];
   error?: string;
   streaming?: boolean;
+  stopped?: boolean;
 }
 
 export interface ChatStreamEvent {
@@ -143,10 +186,13 @@ export interface ChatStreamEvent {
     | "tool_call"
     | "tool_result"
     | "approval_queued"
+    | "warning"
+    | "stopped"
     | "done"
     | "error";
   session_id?: string;
   text?: string;
+  warning?: string;
   call_id?: string;
   name?: string;
   arguments?: Record<string, unknown>;

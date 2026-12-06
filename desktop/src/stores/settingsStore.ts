@@ -77,7 +77,14 @@ export const settingsStore = {
       if (devRes?.output_devices) {
         kayockVoiceStore.setOutputDevices(devRes.output_devices);
       }
-      chatStore.selectModel(cfgRes.settings.default_provider, cfgRes.settings.default_gemini_model);
+      const provider = cfgRes.settings.default_provider;
+      const snap = chatStore.getSnapshot();
+      if (provider === "gemini") {
+        chatStore.selectModel("gemini", cfgRes.settings.default_gemini_model);
+      } else if (snap.provider !== provider) {
+        chatStore.selectModel(provider, snap.model);
+      }
+      void chatStore.refreshModels();
     } catch {
       // Optional initial settings check.
     }

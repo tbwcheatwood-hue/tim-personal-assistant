@@ -1,22 +1,90 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Tim MCP Bridge">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Tim Personal Assistant">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0f172a"/>
-      <stop offset="100%" stop-color="#1e293b"/>
+      <stop offset="0%" stop-color="#0B0C0E"/>
+      <stop offset="100%" stop-color="#171920"/>
     </linearGradient>
-    <linearGradient id="arch" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="100%" stop-color="#34d399"/>
+    <radialGradient id="ember-glow" cx="50%" cy="62%" r="45%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.42"/>
+      <stop offset="55%" stop-color="#C87D55" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0B0C0E" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="flame-outer" x1="0.5" y1="1" x2="0.5" y2="0">
+      <stop offset="0%" stop-color="#D9481E"/>
+      <stop offset="55%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#FB923C"/>
+    </linearGradient>
+    <linearGradient id="flame-mid" x1="0.5" y1="1" x2="0.5" y2="0">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="100%" stop-color="#FACC15"/>
+    </linearGradient>
+    <linearGradient id="flame-core" x1="0.5" y1="1" x2="0.5" y2="0">
+      <stop offset="0%" stop-color="#FEF08A"/>
+      <stop offset="100%" stop-color="#FFFBEB"/>
     </linearGradient>
   </defs>
-  <rect x="6" y="6" width="116" height="116" rx="24" fill="url(#bg)" stroke="#334155" stroke-width="3"/>
-  <path d="M24 84 C36 42, 92 42, 104 84" fill="none" stroke="url(#arch)" stroke-width="7" stroke-linecap="round"/>
-  <line x1="20" y1="84" x2="108" y2="84" stroke="#94a3b8" stroke-width="4" stroke-linecap="round"/>
-  <line x1="42" y1="62" x2="42" y2="84" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
-  <line x1="64" y1="53" x2="64" y2="84" stroke="#38bdf8" stroke-width="4" stroke-linecap="round"/>
-  <line x1="86" y1="62" x2="86" y2="84" stroke="#34d399" stroke-width="4" stroke-linecap="round"/>
-  <circle cx="24" cy="84" r="6" fill="#38bdf8"/>
-  <circle cx="104" cy="84" r="6" fill="#34d399"/>
-  <path d="M64 20 L78 26 V37 C78 46 72 52 64 56 C56 52 50 46 50 37 V26 Z" fill="#0f172a" stroke="#34d399" stroke-width="3"/>
-  <path d="M58 37 L62 41 L71 32" fill="none" stroke="#34d399" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)" stroke="#3A2C26" stroke-width="3"/>
+  <circle cx="64" cy="72" r="46" fill="url(#ember-glow)"/>
+
+  <!-- Glowing ember bed -->
+  <ellipse cx="64" cy="96" rx="28" ry="6" fill="#E85D2A" opacity="0.55"/>
+  <circle cx="52" cy="97" r="3" fill="#F59E0B"/>
+  <circle cx="66" cy="98" r="3.5" fill="#FACC15"/>
+  <circle cx="77" cy="96" r="2.5" fill="#E85D2A"/>
+
+  <!-- Rising sparks -->
+  <circle cx="46" cy="30" r="2.3" fill="#FACC15"/>
+  <circle cx="84" cy="26" r="2.6" fill="#FB923C"/>
+  <circle cx="66" cy="17" r="1.9" fill="#FEF08A"/>
+
+  <!-- Outer campfire flame -->
+  <path
+    d="M64 21
+       C67 34, 83 41, 86 58
+       C88 68, 84 78, 76 83
+       C79 75, 77 67, 72 62
+       C74 71, 69 81, 61 84
+       C51 82, 42 74, 42 60
+       C42 46, 51 39, 54 31
+       C57 36, 58 40, 58 43
+       C60 35, 62 28, 64 21 Z"
+    fill="url(#flame-outer)"
+  />
+
+  <!-- Mid amber flame -->
+  <path
+    d="M63.5 39
+       C67 49, 77 54, 77 66
+       C77 75, 71 82, 64 84
+       C55 82, 49 75, 50 65
+       C50 56, 57 50, 59 44
+       C61 47, 61.5 50, 61.5 52
+       C62.5 47, 63 43, 63.5 39 Z"
+    fill="url(#flame-mid)"
+  />
+
+  <!-- Inner bright core -->
+  <path
+    d="M64 56
+       C67 62, 70 67, 70 73
+       C70 79, 67 83, 64 84
+       C60 83, 57 79, 57 73
+       C57 67, 61 62, 64 56 Z"
+    fill="url(#flame-core)"
+  />
+
+  <!-- Back crossed log (bottom-left to top-right) -->
+  <g transform="rotate(-14 64 90)">
+    <rect x="26" y="84" width="76" height="12" rx="6" fill="#5A321E" stroke="#361D11" stroke-width="1.5"/>
+    <line x1="34" y1="87" x2="90" y2="87" stroke="#C87D55" stroke-width="2" stroke-linecap="round" opacity="0.65"/>
+    <circle cx="96" cy="90" r="5.5" fill="#8C5332" stroke="#361D11" stroke-width="1.2"/>
+  </g>
+
+  <!-- Front crossed log (top-left to bottom-right) -->
+  <g transform="rotate(14 64 90)">
+    <rect x="26" y="84" width="76" height="12" rx="6" fill="#6B3E26" stroke="#361D11" stroke-width="1.5"/>
+    <line x1="36" y1="87" x2="92" y2="87" stroke="#E85D2A" stroke-width="2" stroke-linecap="round" opacity="0.7"/>
+    <circle cx="32" cy="90" r="5.5" fill="#9A5E3A" stroke="#361D11" stroke-width="1.2"/>
+  </g>
 </svg>

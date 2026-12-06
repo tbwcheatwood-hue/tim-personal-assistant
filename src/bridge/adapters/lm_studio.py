@@ -13,6 +13,7 @@ from bridge.policy import (
 )
 
 MAX_INVENTORY_MODELS = 100
+INVENTORY_MIN_TIMEOUT_SECONDS = 10.0
 
 ADAPTER_METADATA = {
     "service_id": "lm-studio",
@@ -178,9 +179,14 @@ class LMStudioAdapter:
             }
 
         url = f"{self._config.lm_studio_base_url}{self._spec.models_path}"
+        inventory_timeout = (
+            max(self._config.timeout_seconds, INVENTORY_MIN_TIMEOUT_SECONDS)
+            if self._config.timeout_seconds >= 2.0
+            else self._config.timeout_seconds
+        )
         http_res = await bounded_http_get_json(
             url,
-            timeout_seconds=self._config.timeout_seconds,
+            timeout_seconds=inventory_timeout,
             max_bytes=self._config.max_bytes,
         )
 
