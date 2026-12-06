@@ -5,15 +5,15 @@
 <h1 align="center">Tim Personal Assistant (<code>tim-mcp-bridge</code>)</h1>
 
 <p align="center">
-  <strong>Cross-platform Tauri v2 native AI workstation &amp; hardened local MCP bridge uniting Gemini API, LM Studio, Temu Borg Swarm, Homelab telemetry, offline Calendar/Tasks, and Kayock Voice Piper/RVC TTS behind server-side policy gates.</strong>
+  <strong>Cross-platform Tauri v2 native AI workstation &amp; hardened local MCP bridge uniting Gemini API, LM Studio, Temu Borg Swarm chat, Homelab telemetry, offline Calendar/Tasks, and Kayock Voice Piper/RVC TTS behind server-side policy gates.</strong>
 </p>
 
 <p align="center">
   <code>Version: 0.2.0</code> &bull;
   <code>Python &gt;= 3.12</code> &bull;
   <code>Tauri v2 + React 19</code> &bull;
-  <code>pytest: 108 passed, 1 skipped</code> &bull;
-  <code>Vitest: 13 passed</code> &bull;
+  <code>pytest: 117 passed, 2 skipped</code> &bull;
+  <code>Vitest: 15 passed</code> &bull;
   <code>Cargo tests: 6 passed</code> &bull;
   <code>Security Audit: 0 findings</code>
 </p>
@@ -24,7 +24,8 @@
 
 **Tim Personal Assistant** (`tim-mcp-bridge`) pairs a fast, keyboard-first **Tauri v2** native desktop workstation with a strict **Python >= 3.12** loopback/stdio backend (`src/bridge/`). Every tool invocation, URL allowlist, secret boundary, memory write, and controlled action is enforced on the server—never only in the UI.
 
-- **Dual-Provider AI Orchestration:** Switch seamlessly between **Google Gemini** (`google-genai` Interactions API) and local **LM Studio** (`http://127.0.0.1:1234`, `trust_env=False`) with shared bounded tool calling (`21` strict tools, `additionalProperties: false`).
+- **Three Chat Providers:** Switch in the model menu or `Ctrl+K` between **Google Gemini** (`google-genai` Interactions API), local **LM Studio** (`http://127.0.0.1:1234`, loopback only), and **Temu Borg** (`http://127.0.0.1:8080` by default, loopback/LAN/Tailscale allowlist). Temu Borg chat streams OpenAI-compatible `/v1/chat/completions` with the keyring Bearer key. All three share bounded tool calling (`21` strict tools, `additionalProperties: false`). Embedding models are omitted from the Temu Borg picker.
+- **Bounded Chat Attachments:** Drop, paste, or pick files in the composer. The sidecar stages them outside the webview (`20 MiB` per file, `50 MiB` and `10` files per turn) and wraps extracts in `<untrusted_attachment>` blocks. Text, code, PDF, DOCX, XLSX, and zip/tar archives are parsed with size and compression caps. Images go inline to Gemini, and to LM Studio only when that loaded model reports vision. Audio can be transcribed locally with Whisper before the turn.
 - **Read-Only First & Approval-Gated Mutations:** Inspection tools never mutate state. Memory writes (`memory_propose`) and controlled actions (`action_preview`) require explicit human review in the **Approval Queue** before execution, guarded by `Read-Only Mode`, `Actions Enabled`, and an immediate **Kill-Switch**.
 - **Native OS Keyring Secrets:** API keys (`gemini_api_key`, `temu_borg_api_key`) are stored in the OS native credential store via Rust `keyring` (GNOME Keyring / KWallet / Windows Credential Manager) with an `0600` per-user config fallback and delivered over a one-line `stdin` handshake (`--token-stdin`)—never in the repo, `localStorage`, frontend state, or redacted logs.
 - **Zero Silent Mock Fallbacks:** `BRIDGE_MODE=live` never substitutes simulated fixtures when LM Studio or Temu Borg is offline; every surface reports honest `LIVE`, `STALE`, `SIMULATED`, or `UNAVAILABLE` status with manual `Retry` controls.
@@ -102,7 +103,7 @@ flowchart LR
 | Adapter | Endpoint / Source | Scope & Safety |
 |---|---|---|
 | `lm-studio` | `http://127.0.0.1:1234` | Read-only `/v1/models` & `/api/v0/models` health + inventory, bounded payloads, `untrusted_data: true`. |
-| `temu-borg` | `http://127.0.0.1:8080` *(local/LAN/Tailscale allowlist)* | Read-only `/health`, `/api/node/identity`, `/v1/models`, `/orchestrator/status` with optional Bearer keyring auth. |
+| `temu-borg` | `http://127.0.0.1:8080` *(local/LAN/Tailscale allowlist)* | Chat provider via `POST /v1/chat/completions`, plus read-only `/health`, `/api/node/identity`, `/v1/models`, and `/orchestrator/status`. Bearer key from the OS keyring when gateway auth is on. |
 | `homelab` | Local host + `homelab_allowlist.json` | CPU/RAM/disk/temp/GPU metrics, allowlisted `systemd`/`windows_service`/`http_loopback` & Tailscale/LAN health checks; approved restarts/SHA-256 maintenance scripts gated via `actions.py`. |
 | `calendar-tasks` | Local SQLite WAL (`calendar_tasks.db`) | Read-only upcoming events, task search, daily briefing, optional HTTPS/loopback read-only sync; mutations gated via `actions.py`. |
 | `voice` | Local `faster-whisper` + `piper` / `spd-say` / Kayock | Local RMS VAD capture, optional device index/name forwarding, Stage 05 preview-first TTS + explicit consent gate. |
@@ -119,7 +120,7 @@ flowchart LR
 
 ### 6-Tab Settings Menu, Kayock Voice Options & Cross-Platform Shortcuts
 
-- **API & Models:** Masked Gemini & Temu Borg API key fields with show/hide toggle, OS Keyring save/clear, live `Test Connection`, default provider & model routing, and base URL configuration.
+- **API & Models:** Masked Gemini & Temu Borg API key fields with show/hide toggle, OS Keyring save/clear, live `Test Connection`, default provider (`Gemini API`, `LM Studio Local`, or `Temu Borg Swarm`), Gemini model, and allowlisted base URLs. The chat model menu lists loaded LM Studio models and Temu Borg swarm models (loaded first, then not-yet-loaded).
 - **Adapters & Homelab:** Tactile switches to enable/disable adapters + validated Homelab allowlist editor preserving SHA-256-pinned maintenance scripts.
 - **Security & Approvals:** Read-Only / Controlled Actions / Kill-Switch controls, approval TTL (`30–600s`), audit retention (`1–365d`), and dashboard buffer size.
 - **Voice & Audio:** Microphone selector, Whisper model, hotkey config, TTS engine selector (`auto` / `kayock` / `piper` / `spd-say`), and Stage 05 preview-before-playback toggle.
@@ -172,6 +173,7 @@ gemini mcp list                                             # Project stdio MCP 
 | `BRIDGE_KILL_SWITCH` | `0` | Immediately halts assistant turns, proposals, memory approvals, and actions |
 | `LM_STUDIO_ENDPOINT` | `http://127.0.0.1:1234` | Loopback-only LM Studio base URL |
 | `TEMU_BORG_ENDPOINT` | `http://127.0.0.1:8080` | Loopback/LAN/Tailscale-allowlisted Temu Borg base URL |
+| `TEMU_BORG_API_KEY` | unset | Optional gateway Bearer key. The OS keyring value wins when the desktop app has saved one. |
 | `BRIDGE_DISABLED_ADAPTERS` | `""` | Comma-separated adapter IDs disabled at startup |
 | `BRIDGE_MEMORY_DB` | `./data/memory.db` | SQLite shared memory DB path (`calendar_tasks.db` & `actions.db` alongside) |
 | `BRIDGE_AUDIT_LOG` | `<db_dir>/audit.jsonl` | Redacted JSONL audit log path (`0600`) |
@@ -188,10 +190,10 @@ gemini mcp list                                             # Project stdio MCP 
 | `.venv/bin/python scripts/security_audit.py` | **0 findings** | Audited `140` tracked files, CSP (`connect-src 'none'`, `object-src 'none'`), `withGlobalTauri: false`, `dangerousDisableAssetCspModification: false`, and capabilities; `bandit` & `pip-audit` not installed in `.venv`. |
 | `.venv/bin/ruff check src tests scripts` | **0 errors** | Full Python lint coverage (`E`, `F`, `I`, `B`, `S`). |
 | `.venv/bin/mypy src scripts` | **0 errors** | Checked all `34` source files. |
-| `.venv/bin/pytest -q` | **108 passed, 1 skipped** | Unit, fault-injection, policy/kill-switch, settings/keyring, Temu Borg, voice, Kayock Voice, and live integration tests (`test_live_gemini_api_tool_call_when_key_configured` skipped when `GEMINI_API_KEY` env var is unset). |
+| `.venv/bin/pytest -q` | **117 passed, 2 skipped** | Unit, fault-injection, policy/kill-switch, attachments, Temu Borg chat provider, settings/keyring, voice, Kayock Voice, and live integration tests. Live Gemini tool-call coverage stays skipped when `GEMINI_API_KEY` is unset. |
 | `cd desktop && npm run typecheck` | **0 errors** | `tsc --noEmit`. |
-| `cd desktop && npm test` | **13 passed, 0 failed** | `App.test.tsx` (`5`) + `Overhaul.test.tsx` (`8`: render isolation profiler, 3 themes, 4 UI scales, `Ctrl+K`, approval expiry/no-autofocus, keyboard shortcuts, `UNAVAILABLE` + Retry, Markdown + Copy + Jump to Latest, Kayock Voice options menu). |
-| `cd desktop && npm run build` | **Passed** | Vite production bundle (`2274` modules). |
+| `cd desktop && npm test` | **15 passed, 0 failed** | `App.test.tsx` (`5`) + `Overhaul.test.tsx` (`10`). |
+| `cd desktop && npm run build` | **Passed** | Vite production bundle (`2276` modules). |
 | `cd desktop/src-tauri && cargo check && cargo test` | **6 passed, 0 failed** | Rust compilation + IPC bounds, SSE splitting, ephemeral port/token, `0600` secret fallback, shortcut idempotency, and live sidecar lifecycle test. |
 
 ---
@@ -213,8 +215,9 @@ tim-personal-assistant/
 │   ├── memory.py & memory_admin.py      # SQLite WAL shared memory & operator CLI
 │   ├── actions.py                       # Preview -> HMAC approve -> idempotent action controller
 │   ├── dashboard.py                     # Standalone loopback read-only web UI
+│   ├── attachments.py                   # Bounded multi-format chat attachment staging and provider formatting
 │   ├── adapters/                        # lm_studio.py, temu_borg.py, homelab.py, calendar_tasks.py, voice.py, kayock_voice.py, registry.py
-│   ├── orchestrator/                    # router.py, gemini_provider.py, lm_studio_provider.py, tools.py, secrets.py
+│   ├── orchestrator/                    # router.py, gemini_provider.py, lm_studio_provider.py, temu_borg_provider.py, openai_chat.py, tools.py, secrets.py
 │   └── voice/                           # audio.py (RMS VAD), stt.py (Whisper), tts.py (Piper/spd-say)
 ├── desktop/
 │   ├── package.json & vite.config.ts    # React 19, TypeScript, Vitest, Lucide, Marked, Highlight.js
@@ -223,15 +226,15 @@ tim-personal-assistant/
 │   │   ├── stores/                      # layoutStore, telemetryStore, approvalStore, chatStore, settingsStore, kayockVoiceStore
 │   │   ├── styles/tokens.css & styles.css # 3 themes, 4 UI scales, class-based hljs tokens, tactile UI
 │   │   ├── components/                  # TitleBar, TelemetryHeader, NavRail, ResizeHandle, InspectorPane,
-│   │   │                                # ChatWorkspace, MessageList, MessageItem, ChatComposer, MarkdownContent,
+│   │   │                                # ChatWorkspace, MessageList, MessageItem, ChatComposer, AttachmentPreviewModal, MarkdownContent,
 │   │   │                                # ToolCallCard, VoiceBar, ApprovalQueue, ExpiryCountdown,
 │   │   │                                # ObservabilityView, SettingsView, KayockVoiceMenu, CommandPalette, MechanicalSwitch
-│   │   └── __tests__/                   # App.test.tsx & Overhaul.test.tsx (13 Vitest tests)
+│   │   └── __tests__/                   # App.test.tsx & Overhaul.test.tsx (15 Vitest tests)
 │   └── src-tauri/
 │       ├── tauri.conf.json              # Strict CSP, frameless defaults, MSI/NSIS/deb/AppImage bundling
 │       ├── capabilities/default.json    # Scoped window-chrome permissions only
 │       └── src/                         # lib.rs, bridge.rs, commands.rs, secrets.rs, shortcuts.rs
-├── tests/{unit,fault,integration}/      # 109 Python tests (108 passed, 1 optional Gemini live skip)
+├── tests/{unit,fault,integration}/      # 119 Python tests (117 passed, 2 skipped)
 ├── scripts/                             # build_release.py, create_shortcut.py, rehearse_lifecycle.py, security_audit.py
 ├── docs/                                # architecture.md, operations.md, permissions.md & docs/images/*
 └── evidence/                            # Audit ledger, live verification, qualification & deployment reports
