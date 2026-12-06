@@ -1,9 +1,9 @@
 {
   "mcpServers": {
     "tim-lab": {
-      "command": "/home/livingroom/JAWBS/tim-mcp-bridge/.venv/bin/python",
+      "command": "/home/livingroom/JAWBS/tim-personal-assistant/.venv/bin/python",
       "args": ["-m", "bridge.server"],
-      "cwd": "/home/livingroom/JAWBS/tim-mcp-bridge",
+      "cwd": "/home/livingroom/JAWBS/tim-personal-assistant",
       "trust": false,
       "includeTools": [
         "bridge_capabilities",
