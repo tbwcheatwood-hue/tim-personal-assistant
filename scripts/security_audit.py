@@ -142,6 +142,46 @@ def main() -> int:
                     }
                 )
 
+    # 5. Tauri desktop CSP & capability checks (if desktop/ exists)
+    tauri_conf = REPO_ROOT / "desktop" / "src-tauri" / "tauri.conf.json"
+    if tauri_conf.is_file():
+        conf_data = json.loads(tauri_conf.read_text(encoding="utf-8"))
+        csp = str(conf_data.get("app", {}).get("security", {}).get("csp", ""))
+        if "connect-src 'none'" not in csp or "object-src 'none'" not in csp:
+            findings.append(
+                {
+                    "id": "AUD-TAURI-CSP",
+                    "severity": "high",
+                    "file": "desktop/src-tauri/tauri.conf.json",
+                    "detail": "Tauri CSP must restrict connect-src 'none' and object-src 'none'",
+                }
+            )
+        if "'unsafe-eval'" in csp or "'unsafe-inline'" in csp:
+            findings.append(
+                {
+                    "id": "AUD-TAURI-CSP-UNSAFE",
+                    "severity": "high",
+                    "file": "desktop/src-tauri/tauri.conf.json",
+                    "detail": "Tauri CSP must not allow unsafe-inline or unsafe-eval",
+                }
+            )
+
+    tauri_caps = REPO_ROOT / "desktop" / "src-tauri" / "capabilities" / "default.json"
+    if tauri_caps.is_file():
+        caps_data = json.loads(tauri_caps.read_text(encoding="utf-8"))
+        perms = [str(p) for p in caps_data.get("permissions", [])]
+        forbidden_prefixes = ("shell:", "fs:", "http:", "process:")
+        bad_perms = [p for p in perms if p.startswith(forbidden_prefixes)]
+        if bad_perms:
+            findings.append(
+                {
+                    "id": "AUD-TAURI-CAPS",
+                    "severity": "high",
+                    "file": "desktop/src-tauri/capabilities/default.json",
+                    "detail": f"Prohibited frontend Tauri capabilities: {bad_perms}",
+                }
+            )
+
     unavailable_tools = [
         tool for tool in ("bandit", "pip-audit") if shutil.which(tool) is None
     ]

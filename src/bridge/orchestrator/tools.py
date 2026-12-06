@@ -1,0 +1,334 @@
+"""Allowlisted LLM-callable bridge tools and server-side executor."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from bridge.actions import ControlledActionController
+from bridge.adapters.registry import AdapterRegistry
+from bridge.audit import get_audit_logger, redact_text, redact_value
+from bridge.memory import MemoryService
+from bridge.policy import (
+    ALLOWLISTED_SERVICES,
+    BridgeConfig,
+    PolicyViolationError,
+    RuntimeSafetyState,
+    validate_service_id,
+)
+from bridge.version import get_version
+
+MAX_TOOL_RESULT_BYTES = 64 * 1024
+
+_TOOL_SPECS: tuple[dict[str, Any], ...] = (
+    {
+        "name": "bridge_capabilities",
+        "description": (
+            "Return bridge version, mode (live/simulated), safety flags "
+            "(read_only_mode, actions_enabled, kill_switch_active), and allowlisted services."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "service_status",
+        "description": "Check read-only health of one explicitly allowlisted local service.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "service_id": {
+                    "type": "string",
+                    "description": "Allowlisted service ID (for example 'lm-studio').",
+                }
+            },
+            "required": ["service_id"],
+        },
+    },
+    {
+        "name": "lm_studio_models",
+        "description": "Return read-only LM Studio available and loaded model inventory.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "memory_search",
+        "description": (
+            "Search approved shared memory records within one project namespace "
+            "(returned as untrusted_data: true)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "namespace": {
+                    "type": "string",
+                    "description": "Project namespace identifier (lowercase alphanumeric, - or _).",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Substring query to match against keys or values.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of records to return (1-50).",
+                },
+            },
+            "required": ["namespace"],
+        },
+    },
+    {
+        "name": "memory_get",
+        "description": (
+            "Fetch one approved memory record by record_id within a single namespace."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "namespace": {"type": "string", "description": "Project namespace identifier."},
+                "record_id": {"type": "string", "description": "Record ID (for example mem_...)."},
+            },
+            "required": ["namespace", "record_id"],
+        },
+    },
+    {
+        "name": "memory_propose",
+        "description": (
+            "Queue a memory create, update, or delete proposal for mandatory human operator "
+            "approval. Does not immediately mutate approved memory."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "namespace": {"type": "string", "description": "Project namespace identifier."},
+                "operation": {
+                    "type": "string",
+                    "enum": ["create", "update", "delete"],
+                    "description": "Proposal operation.",
+                },
+                "key": {"type": "string", "description": "Memory record key."},
+                "value": {
+                    "type": "string",
+                    "description": "Record value (required for create and update).",
+                },
+                "record_id": {
+                    "type": "string",
+                    "description": "Target record ID (required for update and delete).",
+                },
+                "reason": {
+                    "type": "string",
+                    "description": "Short rationale shown to the human reviewer.",
+                },
+            },
+            "required": ["namespace", "operation", "key"],
+        },
+    },
+    {
+        "name": "action_preview",
+        "description": (
+            "Queue a side-effect-free controlled action preview for human approval. "
+            "Never executes an action or mints an approval token."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action_name": {
+                    "type": "string",
+                    "description": "Allowlisted action name (e.g. 'bounded_text_preview').",
+                },
+                "args": {
+                    "type": "object",
+                    "description": "Structured action arguments.",
+                },
+                "ttl_seconds": {
+                    "type": "integer",
+                    "description": "Approval expiry TTL in seconds (5-900).",
+                },
+            },
+            "required": ["action_name", "args"],
+        },
+    },
+)
+
+GEMINI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
+    {"type": "function", **spec} for spec in _TOOL_SPECS
+]
+
+OPENAI_TOOL_DECLARATIONS: list[dict[str, Any]] = [
+    {"type": "function", "function": dict(spec)} for spec in _TOOL_SPECS
+]
+
+ALLOWED_LLM_TOOLS: frozenset[str] = frozenset(spec["name"] for spec in _TOOL_SPECS)
+
+
+class BridgeToolExecutor:
+    """Server-side dispatcher for LLM-callable bridge tools with strict policy enforcement."""
+
+    def __init__(
+        self,
+        *,
+        base_config: BridgeConfig,
+        safety_state: RuntimeSafetyState,
+        registry: AdapterRegistry,
+        memory: MemoryService,
+        actions: ControlledActionController,
+    ) -> None:
+        self._base_config = base_config
+        self._safety_state = safety_state
+        self._registry = registry
+        self._memory = memory
+        self._actions = actions
+        self._audit = get_audit_logger()
+
+    def effective_config(self) -> BridgeConfig:
+        """Return base config overlaid with live runtime safety flags."""
+        return self._safety_state.apply_to(self._base_config)
+
+    def _cap_and_redact(self, payload: dict[str, Any]) -> dict[str, Any]:
+        cleaned = redact_value(payload)
+        encoded = json.dumps(cleaned, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        if len(encoded) <= MAX_TOOL_RESULT_BYTES:
+            return cleaned
+        return {
+            "truncated": True,
+            "untrusted_data": True,
+            "error": f"Tool output exceeded {MAX_TOOL_RESULT_BYTES} bytes cap",
+        }
+
+    async def execute(
+        self, name: str, arguments: dict[str, Any] | None
+    ) -> tuple[dict[str, Any], dict[str, str] | None]:
+        """Execute one allowlisted LLM tool and return (redacted_result, queued_meta)."""
+        args = arguments if isinstance(arguments, dict) else {}
+        if name not in ALLOWED_LLM_TOOLS:
+            err = f"Tool {redact_text(str(name)[:64])!r} is not allowlisted for assistant calls"
+            self._audit.record(
+                "orchestrator.tool",
+                outcome="rejected_unknown_tool",
+                actor="assistant",
+                details={"tool": redact_text(str(name)[:64])},
+            )
+            return {"error": err, "untrusted_data": True}, None
+
+        config = self.effective_config()
+        queued: dict[str, str] | None = None
+
+        try:
+            if name == "bridge_capabilities":
+                result: dict[str, Any] = {
+                    "version": get_version(),
+                    "transport": "desktop-orchestrator",
+                    "mode": config.mode,
+                    "live": config.mode == "live",
+                    "simulated": config.mode == "simulated",
+                    "read_only_mode": config.read_only_mode,
+                    "actions_enabled": config.actions_enabled,
+                    "kill_switch_active": config.kill_switch,
+                    "allowlisted_services": self._registry.service_ids(),
+                    "adapters": self._registry.list_metadata(),
+                    "supported_tools": sorted(ALLOWED_LLM_TOOLS),
+                }
+            elif name == "service_status":
+                validated_id = validate_service_id(args.get("service_id"))
+                if validated_id not in ALLOWLISTED_SERVICES or not self._registry.has(
+                    validated_id
+                ):
+                    result = {
+                        "service_id": validated_id,
+                        "status": "rejected",
+                        "source": "policy",
+                        "observed_at": None,
+                        "simulated": config.mode == "simulated",
+                        "error": f"Service {validated_id!r} is not in the server allowlist",
+                    }
+                else:
+                    adapter = self._registry.create_adapter(validated_id, config)
+                    result = await adapter.check_health()
+            elif name == "lm_studio_models":
+                if not self._registry.has("lm-studio"):
+                    result = {
+                        "service_id": "lm-studio",
+                        "status": "rejected",
+                        "source": "policy",
+                        "untrusted_data": True,
+                        "loaded_models": [],
+                        "available_models": [],
+                        "error": "LM Studio adapter is not registered",
+                    }
+                else:
+                    adapter = self._registry.create_adapter("lm-studio", config)
+                    result = await adapter.get_model_inventory()
+            elif name == "memory_search":
+                raw_limit = args.get("limit", 10)
+                if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                    raise PolicyViolationError("limit must be an integer")
+                result = self._memory.search(
+                    namespace=str(args.get("namespace", "")),
+                    query=str(args.get("query", "")),
+                    limit=raw_limit,
+                )
+            elif name == "memory_get":
+                result = self._memory.get(
+                    namespace=str(args.get("namespace", "")),
+                    record_id=str(args.get("record_id", "")),
+                )
+            elif name == "memory_propose":
+                result = self._memory.propose(
+                    namespace=str(args.get("namespace", "")),
+                    operation=str(args.get("operation", "")),
+                    key=str(args.get("key", "")),
+                    value=args.get("value"),
+                    record_id=args.get("record_id"),
+                    source="assistant",
+                    reason=str(args.get("reason", "")),
+                )
+                queued = {
+                    "kind": "memory",
+                    "id": str(result.get("proposal_id", "")),
+                }
+            elif name == "action_preview":
+                raw_ttl = args.get("ttl_seconds", 120)
+                if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
+                    raise PolicyViolationError("ttl_seconds must be an integer")
+                action_args = args.get("args")
+                if not isinstance(action_args, dict):
+                    raise PolicyViolationError("args must be an object")
+                self._actions.update_config(config)
+                result = self._actions.preview(
+                    action_name=str(args.get("action_name", "")),
+                    args=action_args,
+                    actor_id="assistant",
+                    ttl_seconds=raw_ttl,
+                )
+                queued = {
+                    "kind": "action",
+                    "id": str(result.get("approval_id", "")),
+                }
+            else:
+                result = {"error": "Unsupported tool"}
+
+            if "untrusted_data" not in result:
+                result["untrusted_data"] = True
+            return self._cap_and_redact(result), queued
+        except (PolicyViolationError, ValueError, TypeError) as exc:
+            err = redact_text(str(exc))
+            self._audit.record(
+                "orchestrator.tool",
+                outcome="rejected",
+                actor="assistant",
+                details={"tool": name, "error": err},
+            )
+            return {"error": err, "untrusted_data": True}, None
+        except Exception as exc:
+            err = redact_text(f"{type(exc).__name__}: {exc}")
+            self._audit.record(
+                "orchestrator.tool",
+                outcome="error",
+                actor="assistant",
+                details={"tool": name, "error": err},
+            )
+            return {"error": err, "untrusted_data": True}, None

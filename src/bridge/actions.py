@@ -101,6 +101,10 @@ class ControlledActionController:
         self._audit = get_audit_logger()
         self._init_db()
 
+    def update_config(self, config: BridgeConfig) -> None:
+        """Update the controller's active BridgeConfig (e.g., runtime safety flags)."""
+        self._config = config
+
     @contextmanager
     def _connect(self) -> Iterator[sqlite3.Connection]:
         conn = sqlite3.connect(str(self.db_path), timeout=5.0, isolation_level=None)
@@ -546,3 +550,77 @@ class ControlledActionController:
         with self._connect() as conn:
             row = conn.execute("SELECT COUNT(*) AS cnt FROM action_executions").fetchone()
             return int(row["cnt"]) if row else 0
+
+    def _serialize_approval_row(self, row: sqlite3.Row, now_dt: datetime) -> dict[str, Any]:
+        """Serialize an action_approvals row for operator inspection without exposing nonce."""
+        raw_status = str(row["status"])
+        expires_at = str(row["expires_at"])
+        is_expired = False
+        try:
+            is_expired = datetime.fromisoformat(expires_at) <= now_dt
+        except ValueError:
+            is_expired = False
+        effective_status = (
+            "expired"
+            if is_expired and raw_status in {"pending", "approved"}
+            else raw_status
+        )
+        try:
+            parsed_args = json.loads(row["canonical_args"])
+        except json.JSONDecodeError:
+            parsed_args = {}
+        return {
+            "approval_id": row["approval_id"],
+            "action_name": row["action_name"],
+            "args_hash": row["args_hash"],
+            "args": parsed_args,
+            "actor_id": row["actor_id"],
+            "status": effective_status,
+            "is_expired": is_expired,
+            "created_at": row["created_at"],
+            "expires_at": expires_at,
+            "approved_by": row["approved_by"],
+            "approved_at": row["approved_at"],
+            "consumed_at": row["consumed_at"],
+        }
+
+    def list_approvals(
+        self, *, status: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List action approval requests for operator inspection (never returns nonce/token)."""
+        bounded = max(1, min(int(limit), 100))
+        now_dt = datetime.now(UTC)
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT approval_id, action_name, args_hash, canonical_args, actor_id,
+                       status, created_at, expires_at, approved_by, approved_at, consumed_at
+                FROM action_approvals
+                ORDER BY created_at DESC
+                LIMIT ?
+                """,
+                (bounded,),
+            ).fetchall()
+        items = [self._serialize_approval_row(row, now_dt) for row in rows]
+        if status and status != "all":
+            items = [item for item in items if item["status"] == status]
+        return items
+
+    def get_approval(self, approval_id: str) -> dict[str, Any] | None:
+        """Return one safe approval record by ID (never returns nonce/token)."""
+        if not isinstance(approval_id, str) or not approval_id.strip():
+            return None
+        now_dt = datetime.now(UTC)
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT approval_id, action_name, args_hash, canonical_args, actor_id,
+                       status, created_at, expires_at, approved_by, approved_at, consumed_at
+                FROM action_approvals
+                WHERE approval_id = ?
+                """,
+                (approval_id.strip(),),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._serialize_approval_row(row, now_dt)

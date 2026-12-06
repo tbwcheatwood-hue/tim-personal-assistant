@@ -1,0 +1,421 @@
+import React, { useCallback, useEffect, useRef, useState } from "react";
+import { bridgeApi } from "./api";
+import { ApprovalQueue } from "./components/ApprovalQueue";
+import { ChatView } from "./components/ChatView";
+import { ObservabilityView } from "./components/ObservabilityView";
+import { SafetyBar } from "./components/SafetyBar";
+import type {
+  ActionApproval,
+  BridgeLifecycleEvent,
+  BridgeStatus,
+  ChatMessage,
+  ChatStreamEvent,
+  MemoryProposal,
+  ModelsResponse,
+  ProviderId,
+  SafetyState
+} from "./types";
+
+type ActiveTab = "chat" | "approvals" | "observability";
+
+export const App: React.FC = () => {
+  const [tab, setTab] = useState<ActiveTab>("chat");
+  const [lifecycle, setLifecycle] = useState<BridgeLifecycleEvent>({
+    state: "restarting",
+    detail: "Connecting to local bridge...",
+    restarts: 0
+  });
+  const [status, setStatus] = useState<BridgeStatus | null>(null);
+  const [models, setModels] = useState<ModelsResponse | null>(null);
+  const [safety, setSafety] = useState<SafetyState>({
+    read_only_mode: true,
+    actions_enabled: false,
+    kill_switch: false
+  });
+  const [proposals, setProposals] = useState<MemoryProposal[]>([]);
+  const [actions, setActions] = useState<ActionApproval[]>([]);
+  const [provider, setProvider] = useState<ProviderId>("gemini");
+  const [model, setModel] = useState<string>("gemini-4-hydrogen");
+  const [sessionId, setSessionId] = useState<string | null>(null);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [streaming, setStreaming] = useState(false);
+  const [safetyBusy, setSafetyBusy] = useState(false);
+  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+
+  const pollInFlight = useRef(false);
+  const activeReqRef = useRef<string | null>(null);
+
+  const refreshQueue = useCallback(async () => {
+    try {
+      const [memRes, actRes] = await Promise.all([
+        bridgeApi.getMemoryProposals("pending"),
+        bridgeApi.getActionApprovals("all")
+      ]);
+      setProposals(memRes.proposals);
+      setActions(actRes.approvals);
+    } catch {
+      // Handled by status poller lifecycle state.
+    }
+  }, []);
+
+  const refreshStatus = useCallback(async () => {
+    if (pollInFlight.current) return;
+    pollInFlight.current = true;
+    try {
+      const [st, sf] = await Promise.all([
+        bridgeApi.getStatus(),
+        bridgeApi.getSafetyState()
+      ]);
+      setStatus(st);
+      setSafety(sf);
+      setLifecycle((prev) =>
+        prev.state === "connected" ? prev : { state: "connected", detail: null, restarts: 0 }
+      );
+      setErrorBanner(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setLifecycle((prev) => ({ ...prev, state: "disconnected", detail: msg }));
+    } finally {
+      pollInFlight.current = false;
+    }
+  }, []);
+
+  const refreshModels = useCallback(async () => {
+    try {
+      const res = await bridgeApi.getModels();
+      setModels(res);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshStatus();
+    void refreshModels();
+    void refreshQueue();
+    const id = window.setInterval(() => {
+      void refreshStatus();
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [refreshModels, refreshQueue, refreshStatus]);
+
+  useEffect(() => {
+    let unlistenChat: (() => void) | undefined;
+    let unlistenLife: (() => void) | undefined;
+
+    void bridgeApi
+      .onChatEvent((ev: ChatStreamEvent) => {
+        if (ev.session_id) {
+          setSessionId(ev.session_id);
+        }
+        if (ev.type === "approval_queued") {
+          void refreshQueue();
+          void refreshStatus();
+        }
+        setMessages((prev) =>
+          prev.map((m) => {
+            if (m.id !== ev.request_id) return m;
+            if (ev.type === "text_delta" && ev.text) {
+              return { ...m, content: m.content + ev.text };
+            }
+            if (ev.type === "tool_call" && ev.call_id && ev.name) {
+              return {
+                ...m,
+                tools: [
+                  ...m.tools,
+                  {
+                    call_id: ev.call_id,
+                    name: ev.name,
+                    arguments: ev.arguments ?? {}
+                  }
+                ]
+              };
+            }
+            if (ev.type === "tool_result" && ev.call_id) {
+              return {
+                ...m,
+                tools: m.tools.map((t) =>
+                  t.call_id === ev.call_id
+                    ? { ...t, result: ev.result, untrusted_data: ev.untrusted_data }
+                    : t
+                )
+              };
+            }
+            if (ev.type === "error") {
+              return { ...m, error: ev.error ?? "Unknown stream error", streaming: false };
+            }
+            if (ev.type === "done") {
+              return { ...m, streaming: false };
+            }
+            return m;
+          })
+        );
+        if (ev.type === "done" || ev.type === "error") {
+          activeReqRef.current = null;
+          setStreaming(false);
+        }
+      })
+      .then((fn) => {
+        unlistenChat = fn;
+      });
+
+    void bridgeApi
+      .onLifecycleEvent((ev) => {
+        setLifecycle(ev);
+        if (ev.state === "connected") {
+          void refreshStatus();
+          void refreshModels();
+          void refreshQueue();
+        }
+      })
+      .then((fn) => {
+        unlistenLife = fn;
+      });
+
+    return () => {
+      unlistenChat?.();
+      unlistenLife?.();
+    };
+  }, [refreshModels, refreshQueue, refreshStatus]);
+
+  const handleSend = async (text: string) => {
+    const reqId = `req_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
+    activeReqRef.current = reqId;
+    setStreaming(true);
+    setErrorBanner(null);
+
+    const userMsg: ChatMessage = {
+      id: `usr_${reqId}`,
+      role: "user",
+      content: text,
+      tools: []
+    };
+    const assistantMsg: ChatMessage = {
+      id: reqId,
+      role: "assistant",
+      content: "",
+      provider,
+      model,
+      tools: [],
+      streaming: true
+    };
+    setMessages((prev) => [...prev, userMsg, assistantMsg]);
+
+    try {
+      await bridgeApi.sendChatMessage({
+        requestId: reqId,
+        provider,
+        model,
+        message: text,
+        sessionId
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setMessages((prev) =>
+        prev.map((m) => (m.id === reqId ? { ...m, error: msg, streaming: false } : m))
+      );
+      setStreaming(false);
+    }
+  };
+
+  const handleToggleReadOnly = async () => {
+    setSafetyBusy(true);
+    setErrorBanner(null);
+    try {
+      const nextReadOnly = !safety.read_only_mode;
+      const updated = await bridgeApi.updateSafetyState({
+        readOnlyMode: nextReadOnly,
+        actionsEnabled: nextReadOnly ? false : safety.actions_enabled
+      });
+      setSafety(updated);
+      await refreshStatus();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSafetyBusy(false);
+    }
+  };
+
+  const handleToggleActions = async () => {
+    setSafetyBusy(true);
+    setErrorBanner(null);
+    try {
+      const updated = await bridgeApi.updateSafetyState({
+        actionsEnabled: !safety.actions_enabled
+      });
+      setSafety(updated);
+      await refreshStatus();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSafetyBusy(false);
+    }
+  };
+
+  const handleToggleKillSwitch = async () => {
+    setSafetyBusy(true);
+    setErrorBanner(null);
+    try {
+      const updated = await bridgeApi.updateSafetyState({
+        killSwitch: !safety.kill_switch
+      });
+      setSafety(updated);
+      await refreshStatus();
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSafetyBusy(false);
+    }
+  };
+
+  const handleRestart = async () => {
+    setSafetyBusy(true);
+    setErrorBanner(null);
+    try {
+      await bridgeApi.restartBridge();
+      await Promise.all([refreshStatus(), refreshModels(), refreshQueue()]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSafetyBusy(false);
+    }
+  };
+
+  const handleDecideMemory = async (
+    proposalId: string,
+    decision: "approve" | "reject",
+    note: string
+  ) => {
+    setErrorBanner(null);
+    try {
+      await bridgeApi.decideMemoryProposal({ proposalId, decision, decisionNote: note });
+      await Promise.all([refreshQueue(), refreshStatus()]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleApproveExecuteAction = async (approvalId: string) => {
+    setErrorBanner(null);
+    try {
+      await bridgeApi.approveAndExecuteAction(approvalId);
+      await Promise.all([refreshQueue(), refreshStatus()]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleRejectAction = async (approvalId: string) => {
+    setErrorBanner(null);
+    try {
+      await bridgeApi.rejectAction(approvalId);
+      await Promise.all([refreshQueue(), refreshStatus()]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleCancelAction = async (approvalId: string, actorId: string) => {
+    setErrorBanner(null);
+    try {
+      await bridgeApi.cancelAction(approvalId, actorId);
+      await Promise.all([refreshQueue(), refreshStatus()]);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const pendingActionCount = actions.filter((a) => a.status === "pending" && !a.is_expired).length;
+  const pendingTotal = proposals.length + pendingActionCount;
+
+  return (
+    <div className="app-shell">
+      <SafetyBar
+        version={status?.version ?? "0.1.0"}
+        lifecycle={lifecycle}
+        safety={safety}
+        busy={safetyBusy}
+        onToggleReadOnly={() => void handleToggleReadOnly()}
+        onToggleActions={() => void handleToggleActions()}
+        onToggleKillSwitch={() => void handleToggleKillSwitch()}
+        onRestart={() => void handleRestart()}
+      />
+
+      <div className="workspace-grid">
+        <nav className="nav-rail" aria-label="Main navigation">
+          <button
+            type="button"
+            className={`nav-btn ${tab === "chat" ? "active" : ""}`}
+            onClick={() => setTab("chat")}
+          >
+            <span>Assistant Chat</span>
+          </button>
+          <button
+            type="button"
+            className={`nav-btn ${tab === "approvals" ? "active" : ""}`}
+            onClick={() => {
+              setTab("approvals");
+              void refreshQueue();
+            }}
+          >
+            <span>Approvals</span>
+            <span className="badge badge-neutral" data-testid="pending-badge">
+              {pendingTotal}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`nav-btn ${tab === "observability" ? "active" : ""}`}
+            onClick={() => {
+              setTab("observability");
+              void refreshStatus();
+            }}
+          >
+            <span>Observability</span>
+          </button>
+        </nav>
+
+        <main className="main-pane">
+          {errorBanner ? <div className="error-banner">{errorBanner}</div> : null}
+
+          {tab === "chat" ? (
+            <ChatView
+              models={models}
+              provider={provider}
+              model={model}
+              messages={messages}
+              streaming={streaming}
+              onSelectModel={(p, m) => {
+                setProvider(p);
+                setModel(m);
+              }}
+              onRefreshModels={() => void refreshModels()}
+              onSend={(text) => void handleSend(text)}
+              onNewSession={() => {
+                setSessionId(null);
+                setMessages([]);
+              }}
+            />
+          ) : null}
+
+          {tab === "approvals" ? (
+            <ApprovalQueue
+              proposals={proposals}
+              actions={actions}
+              safety={safety}
+              onRefresh={() => void refreshQueue()}
+              onDecideMemory={(id, dec, note) => void handleDecideMemory(id, dec, note)}
+              onApproveExecuteAction={(id) => void handleApproveExecuteAction(id)}
+              onRejectAction={(id) => void handleRejectAction(id)}
+              onCancelAction={(id, actor) => void handleCancelAction(id, actor)}
+            />
+          ) : null}
+
+          {tab === "observability" ? (
+            <ObservabilityView status={status} onRefresh={() => void refreshStatus()} />
+          ) : null}
+        </main>
+      </div>
+    </div>
+  );
+};

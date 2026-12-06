@@ -1,0 +1,161 @@
+use crate::bridge::BridgeManager;
+use reqwest::Method;
+use serde_json::{json, Value};
+use std::sync::Arc;
+use tauri::{AppHandle, State};
+
+fn validate_safe_id(id: &str) -> Result<&str, String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err("Invalid identifier format".to_string());
+    }
+    Ok(trimmed)
+}
+
+#[tauri::command]
+pub async fn get_bridge_status(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge.request_json(Method::GET, "/api/status", None).await
+}
+
+#[tauri::command]
+pub async fn get_models(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge.request_json(Method::GET, "/api/models", None).await
+}
+
+#[tauri::command]
+pub async fn send_chat_message(
+    app: AppHandle,
+    bridge: State<'_, Arc<BridgeManager>>,
+    request_id: String,
+    provider: String,
+    model: String,
+    message: String,
+    session_id: Option<String>,
+) -> Result<(), String> {
+    let payload = json!({
+        "provider": provider,
+        "model": model,
+        "message": message,
+        "session_id": session_id,
+    });
+    bridge.stream_chat(&app, &request_id, payload).await
+}
+
+#[tauri::command]
+pub async fn get_memory_proposals(
+    bridge: State<'_, Arc<BridgeManager>>,
+    status: Option<String>,
+) -> Result<Value, String> {
+    let filter = status.unwrap_or_else(|| "pending".to_string());
+    let safe_filter = validate_safe_id(&filter)?;
+    let path = format!("/api/memory/proposals?status={safe_filter}");
+    bridge.request_json(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn decide_memory_proposal(
+    bridge: State<'_, Arc<BridgeManager>>,
+    proposal_id: String,
+    decision: String,
+    decided_by: Option<String>,
+    decision_note: Option<String>,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_id(&proposal_id)?;
+    let action = match decision.as_str() {
+        "approve" => "approve",
+        "reject" => "reject",
+        _ => return Err("decision must be 'approve' or 'reject'".to_string()),
+    };
+    let path = format!("/api/memory/proposals/{safe_id}/{action}");
+    let body = json!({
+        "decided_by": decided_by.unwrap_or_else(|| "operator".to_string()),
+        "decision_note": decision_note.unwrap_or_default(),
+    });
+    bridge.request_json(Method::POST, &path, Some(body)).await
+}
+
+#[tauri::command]
+pub async fn get_action_approvals(
+    bridge: State<'_, Arc<BridgeManager>>,
+    status: Option<String>,
+) -> Result<Value, String> {
+    let filter = status.unwrap_or_else(|| "all".to_string());
+    let safe_filter = validate_safe_id(&filter)?;
+    let path = format!("/api/actions?status={safe_filter}");
+    bridge.request_json(Method::GET, &path, None).await
+}
+
+#[tauri::command]
+pub async fn approve_and_execute_action(
+    bridge: State<'_, Arc<BridgeManager>>,
+    approval_id: String,
+    approved_by: Option<String>,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_id(&approval_id)?;
+    let path = format!("/api/actions/{safe_id}/approve-execute");
+    let body = json!({
+        "approved_by": approved_by.unwrap_or_else(|| "operator".to_string()),
+    });
+    bridge.request_json(Method::POST, &path, Some(body)).await
+}
+
+#[tauri::command]
+pub async fn reject_action(
+    bridge: State<'_, Arc<BridgeManager>>,
+    approval_id: String,
+    actor_id: Option<String>,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_id(&approval_id)?;
+    let path = format!("/api/actions/{safe_id}/reject");
+    let body = json!({
+        "actor_id": actor_id.unwrap_or_else(|| "operator".to_string()),
+    });
+    bridge.request_json(Method::POST, &path, Some(body)).await
+}
+
+#[tauri::command]
+pub async fn cancel_action(
+    bridge: State<'_, Arc<BridgeManager>>,
+    approval_id: String,
+    actor_id: Option<String>,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_id(&approval_id)?;
+    let path = format!("/api/actions/{safe_id}/cancel");
+    let body = json!({
+        "actor_id": actor_id.unwrap_or_else(|| "operator".to_string()),
+    });
+    bridge.request_json(Method::POST, &path, Some(body)).await
+}
+
+#[tauri::command]
+pub async fn get_safety_state(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge.request_json(Method::GET, "/api/safety", None).await
+}
+
+#[tauri::command]
+pub async fn update_safety_state(
+    bridge: State<'_, Arc<BridgeManager>>,
+    read_only_mode: Option<bool>,
+    actions_enabled: Option<bool>,
+    kill_switch: Option<bool>,
+) -> Result<Value, String> {
+    let body = json!({
+        "read_only_mode": read_only_mode,
+        "actions_enabled": actions_enabled,
+        "kill_switch": kill_switch,
+        "actor": "operator",
+    });
+    bridge
+        .request_json(Method::POST, "/api/safety", Some(body))
+        .await
+}
+
+#[tauri::command]
+pub async fn restart_bridge(bridge: State<'_, Arc<BridgeManager>>) -> Result<(), String> {
+    bridge.manual_restart().await
+}

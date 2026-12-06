@@ -5,8 +5,9 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -179,6 +180,78 @@ class BridgeConfig:
             memory_db_path=db_path,
             audit_log_path=audit_log_path,
         )
+
+
+class RuntimeSafetyState:
+    """Thread-safe runtime safety flags for operator read-only, actions, and kill-switch."""
+
+    def __init__(self, base_config: BridgeConfig) -> None:
+        self._lock = threading.Lock()
+        self._read_only_mode = bool(base_config.read_only_mode)
+        self._actions_enabled = bool(base_config.actions_enabled)
+        self._kill_switch = bool(base_config.kill_switch)
+
+    def snapshot(self) -> dict[str, bool]:
+        """Return a copy of the current runtime safety flags."""
+        with self._lock:
+            return {
+                "read_only_mode": self._read_only_mode,
+                "actions_enabled": self._actions_enabled,
+                "kill_switch": self._kill_switch,
+            }
+
+    def apply_to(self, config: BridgeConfig) -> BridgeConfig:
+        """Return a BridgeConfig copy with current runtime safety flags applied."""
+        with self._lock:
+            return replace(
+                config,
+                read_only_mode=self._read_only_mode,
+                actions_enabled=self._actions_enabled,
+                kill_switch=self._kill_switch,
+            )
+
+    def update(
+        self,
+        *,
+        read_only_mode: bool | None = None,
+        actions_enabled: bool | None = None,
+        kill_switch: bool | None = None,
+        actor: str = "operator",
+    ) -> dict[str, bool]:
+        """Validate actor and update runtime safety flags with audit logging."""
+        if not isinstance(actor, str) or not actor.strip():
+            raise PolicyViolationError("actor is required to update safety state")
+        cleaned_actor = actor.strip()[:64]
+        for name, val in (
+            ("read_only_mode", read_only_mode),
+            ("actions_enabled", actions_enabled),
+            ("kill_switch", kill_switch),
+        ):
+            if val is not None and not isinstance(val, bool):
+                raise PolicyViolationError(f"{name} must be a boolean")
+
+        with self._lock:
+            if read_only_mode is not None:
+                self._read_only_mode = read_only_mode
+            if actions_enabled is not None:
+                self._actions_enabled = actions_enabled
+            if kill_switch is not None:
+                self._kill_switch = kill_switch
+            state = {
+                "read_only_mode": self._read_only_mode,
+                "actions_enabled": self._actions_enabled,
+                "kill_switch": self._kill_switch,
+            }
+
+        from bridge.audit import get_audit_logger
+
+        get_audit_logger().record(
+            "safety.state.update",
+            outcome="updated",
+            actor=cleaned_actor,
+            details=state,
+        )
+        return state
 
 
 @dataclass(frozen=True)
