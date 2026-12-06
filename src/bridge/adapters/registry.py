@@ -175,4 +175,21 @@ def create_default_registry(*, disabled: set[str] | None = None) -> AdapterRegis
             )
         except ModuleNotFoundError:
             pass
+    if "email-triage" not in disabled_ids:
+        try:
+            mod = importlib.import_module("bridge.adapters.email_triage")
+            registry.register(
+                AdapterEntry(
+                    service_id="email-triage",
+                    metadata=dict(mod.ADAPTER_METADATA),
+                    factory=mod.EmailTriageAdapter,
+                    tool_names=(
+                        "email_triage_unread",
+                        "email_triage_search",
+                        "email_triage_thread",
+                    ),
+                )
+            )
+        except ModuleNotFoundError:
+            pass
     return registry

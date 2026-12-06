@@ -58,6 +58,7 @@ pub struct BridgeManager {
     http: reqwest::Client,
     active_chat_streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
     allowed_dropped_paths: Arc<Mutex<HashSet<PathBuf>>>,
+    allowed_vault_folders: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 fn format_reqwest_error(err: &reqwest::Error) -> String {
@@ -130,7 +131,9 @@ pub fn generate_bearer_token() -> String {
 
 pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
     for ancestor in start.ancestors() {
-        if ancestor.join("src/bridge/desktop_api.py").is_file() {
+        if ancestor.join("src/bridge/desktop_api/__init__.py").is_file()
+            || ancestor.join("src/bridge/desktop_api.py").is_file()
+        {
             return Some(ancestor.to_path_buf());
         }
     }
@@ -140,7 +143,10 @@ pub fn find_repo_root(start: &Path) -> Option<PathBuf> {
 pub fn resolve_python_and_repo() -> Result<(PathBuf, PathBuf), String> {
     let explicit_repo = std::env::var_os("BRIDGE_REPO_ROOT").map(PathBuf::from);
     let repo_root = explicit_repo
-        .filter(|p| p.join("src/bridge/desktop_api.py").is_file())
+        .filter(|p| {
+            p.join("src/bridge/desktop_api/__init__.py").is_file()
+                || p.join("src/bridge/desktop_api.py").is_file()
+        })
         .or_else(|| std::env::current_dir().ok().and_then(|d| find_repo_root(&d)))
         .or_else(|| {
             std::env::current_exe()
@@ -194,6 +200,7 @@ impl BridgeManager {
             http,
             active_chat_streams: Arc::new(Mutex::new(HashMap::new())),
             allowed_dropped_paths: Arc::new(Mutex::new(HashSet::new())),
+            allowed_vault_folders: Arc::new(Mutex::new(HashSet::new())),
         })
     }
 
@@ -585,6 +592,31 @@ impl BridgeManager {
         None
     }
 
+    pub async fn register_vault_folder_path(&self, path: PathBuf) {
+        let mut guard = self.allowed_vault_folders.lock().await;
+        if let Ok(canon) = std::fs::canonicalize(&path) {
+            guard.insert(canon);
+        }
+        guard.insert(path);
+    }
+
+    pub async fn take_allowed_vault_folder_path(&self, path: &Path) -> Option<PathBuf> {
+        let canon = std::fs::canonicalize(path).ok();
+        let mut guard = self.allowed_vault_folders.lock().await;
+        if guard.remove(path) {
+            if let Some(ref c) = canon {
+                guard.remove(c);
+            }
+            return Some(canon.unwrap_or_else(|| path.to_path_buf()));
+        }
+        if let Some(ref c) = canon {
+            if guard.remove(c) {
+                return Some(c.clone());
+            }
+        }
+        None
+    }
+
     pub async fn upload_attachment_bytes(
         &self,
         filename: &str,
@@ -895,5 +927,19 @@ mod tests {
         assert!(mgr.take_allowed_dropped_path(&tmp).await.is_some());
         // Consumed after single stage call
         assert!(mgr.take_allowed_dropped_path(&tmp).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_vault_folder_allowlist_rejects_unpicked_paths() {
+        let mgr = BridgeManager::new().expect("manager");
+        let tmp = std::env::current_dir().expect("cwd");
+        assert!(mgr
+            .take_allowed_vault_folder_path(Path::new("/etc"))
+            .await
+            .is_none());
+
+        mgr.register_vault_folder_path(tmp.clone()).await;
+        assert!(mgr.take_allowed_vault_folder_path(&tmp).await.is_some());
+        assert!(mgr.take_allowed_vault_folder_path(&tmp).await.is_none());
     }
 }

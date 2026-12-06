@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { FileText, Paperclip, Send, Square, X } from "lucide-react";
+import { Camera, Clipboard, FileText, Paperclip, Send, Square, X } from "lucide-react";
+import { bridgeApi } from "../api";
 import { chatStore, useChatSelector } from "../stores/chatStore";
 
 function formatShortBytes(bytes: number): string {
@@ -10,9 +11,26 @@ function formatShortBytes(bytes: number): string {
 
 export const ChatComposer: React.FC = React.memo(() => {
   const [draft, setDraft] = useState("");
+  const [vaultNamespaces, setVaultNamespaces] = useState<string[]>([]);
   const streaming = useChatSelector((s) => s.streaming);
   const draftInjection = useChatSelector((s) => s.draftInjection);
   const pendingAttachments = useChatSelector((s) => s.pendingAttachments);
+  const vaultNamespace = useChatSelector((s) => s.vaultNamespace);
+
+  useEffect(() => {
+    let active = true;
+    void bridgeApi
+      .vaultListFolders?.()
+      .then((res) => {
+        if (!active) return;
+        const list = res?.status?.namespaces ?? [];
+        if (list.length > 0) setVaultNamespaces(list);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const readyCount = pendingAttachments.filter(
     (a) => a.status !== "parsing" && a.status !== "error"
@@ -108,6 +126,46 @@ export const ChatComposer: React.FC = React.memo(() => {
         >
           <Paperclip size={15} aria-hidden="true" />
         </button>
+
+        <button
+          type="button"
+          className="btn btn-sm composer-attach-btn"
+          onClick={() => void chatStore.captureScreenRegion()}
+          disabled={streaming}
+          data-testid="capture-screen-btn"
+          aria-label="Capture screen region"
+          title="Capture screen region into chat"
+        >
+          <Camera size={15} aria-hidden="true" />
+        </button>
+
+        <button
+          type="button"
+          className="btn btn-sm composer-attach-btn"
+          onClick={() => void chatStore.captureClipboardContext()}
+          disabled={streaming}
+          data-testid="attach-clipboard-btn"
+          aria-label="Attach clipboard context"
+          title="Attach clipboard text or image"
+        >
+          <Clipboard size={15} aria-hidden="true" />
+        </button>
+
+        <select
+          className="select-input composer-vault-select"
+          value={vaultNamespace ?? ""}
+          onChange={(e) => chatStore.setVaultNamespace(e.target.value || null)}
+          data-testid="vault-scope-select"
+          aria-label="Vault Scope"
+          title="Restrict Knowledge Vault RAG scope"
+        >
+          <option value="">Vault: Off</option>
+          {vaultNamespaces.map((ns) => (
+            <option key={ns} value={ns}>
+              Vault: {ns}
+            </option>
+          ))}
+        </select>
 
         <textarea
           className="textarea-input"

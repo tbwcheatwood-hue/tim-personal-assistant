@@ -60,7 +60,27 @@ const mocks = vi.hoisted(() => {
     kayockVoicePreviewSpeak: vi.fn(),
     checkShortcutStatus: vi.fn(),
     createDesktopShortcut: vi.fn(),
-    setLaunchOnStartup: vi.fn()
+    setLaunchOnStartup: vi.fn(),
+    listThreads: vi.fn(),
+    createThread: vi.fn(),
+    getThread: vi.fn(),
+    updateThread: vi.fn(),
+    deleteThread: vi.fn(),
+    exportThread: vi.fn(),
+    getCalendarOverview: vi.fn(),
+    getHomelabOverview: vi.fn(),
+    getMemoryRecords: vi.fn(),
+    proposeMemory: vi.fn(),
+    previewAction: vi.fn(),
+    getGlobalHotkeyStatus: vi.fn(),
+    updateGlobalHotkey: vi.fn(),
+    setMinimizeToTray: vi.fn(),
+    toggleQuickSummon: vi.fn(),
+    hideQuickSummon: vi.fn(),
+    expandQuickSummonToMain: vi.fn(),
+    sendDesktopNotification: vi.fn(),
+    checkAlerts: vi.fn(),
+    getDailyBriefing: vi.fn()
   };
 });
 
@@ -108,13 +128,36 @@ vi.mock("../api", () => ({
     checkShortcutStatus: mocks.checkShortcutStatus,
     createDesktopShortcut: mocks.createDesktopShortcut,
     setLaunchOnStartup: mocks.setLaunchOnStartup,
+    listThreads: mocks.listThreads,
+    createThread: mocks.createThread,
+    getThread: mocks.getThread,
+    updateThread: mocks.updateThread,
+    deleteThread: mocks.deleteThread,
+    exportThread: mocks.exportThread,
+    getCalendarOverview: mocks.getCalendarOverview,
+    getHomelabOverview: mocks.getHomelabOverview,
+    getMemoryRecords: mocks.getMemoryRecords,
+    proposeMemory: mocks.proposeMemory,
+    previewAction: mocks.previewAction,
+    getGlobalHotkeyStatus: mocks.getGlobalHotkeyStatus,
+    updateGlobalHotkey: mocks.updateGlobalHotkey,
+    setMinimizeToTray: mocks.setMinimizeToTray,
+    toggleQuickSummon: mocks.toggleQuickSummon,
+    hideQuickSummon: mocks.hideQuickSummon,
+    expandQuickSummonToMain: mocks.expandQuickSummonToMain,
+    sendDesktopNotification: mocks.sendDesktopNotification,
+    checkAlerts: mocks.checkAlerts,
+    getDailyBriefing: mocks.getDailyBriefing,
     onChatEvent: async (cb: (ev: ChatStreamEvent) => void) => {
       mocks.chatHandler = cb;
       return () => {
         mocks.chatHandler = null;
       };
     },
-    onLifecycleEvent: async () => () => {}
+    onLifecycleEvent: async () => () => {},
+    onTrayStateChanged: async () => () => {},
+    onQuickSummonExpand: async () => () => {},
+    onQuickSummonFocus: async () => () => {}
   }
 }));
 
@@ -128,6 +171,30 @@ describe("Tim Personal Assistant Desktop UI", () => {
     approvalStore.reset();
     settingsStore.reset();
     kayockVoiceStore.reset();
+    mocks.listThreads.mockResolvedValue({ threads: [], count: 0, query: "" });
+    mocks.getGlobalHotkeyStatus.mockResolvedValue({
+      hotkey: "Alt+Space",
+      registered: true,
+      wayland_warning: false,
+      error: null
+    });
+    mocks.updateGlobalHotkey.mockResolvedValue({
+      hotkey: "Alt+Space",
+      registered: true,
+      wayland_warning: false,
+      error: null
+    });
+    mocks.setMinimizeToTray.mockResolvedValue(false);
+    mocks.checkAlerts.mockResolvedValue({
+      observed_at: "2026-12-06T01:40:00Z",
+      read_only: true,
+      alerts_enabled: true,
+      quiet_hours_active: false,
+      active_alerts: [],
+      triggered: [],
+      briefing_due: false,
+      briefing_date: null
+    });
     mocks.getSafetyState.mockResolvedValue({
       read_only_mode: true,
       actions_enabled: false,

@@ -213,6 +213,83 @@ class MemoryService:
         )
         return {"namespace": ns, "count": len(records), "records": records}
 
+    def list_namespaces(self) -> list[str]:
+        """List distinct namespaces that currently hold active memory records."""
+        with self._connect(readonly=True) as conn:
+            rows = conn.execute(
+                """
+                SELECT DISTINCT namespace
+                FROM memory_records
+                WHERE deleted_at IS NULL
+                ORDER BY namespace ASC
+                """
+            ).fetchall()
+        return [str(r["namespace"]) for r in rows]
+
+    def list_records(
+        self,
+        *,
+        namespace: str | None = None,
+        query: str = "",
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        """List active approved memory records with optional namespace and substring filter."""
+        ns_filter: str | None = None
+        if namespace is not None and namespace.strip() and namespace.strip().lower() != "all":
+            ns_filter = validate_namespace(namespace)
+        if not isinstance(query, str):
+            raise PolicyViolationError("query must be a string")
+        bounded_limit = max(1, min(int(limit), 200))
+        escaped = (
+            query.strip()
+            .replace("\\", "\\\\")
+            .replace("%", "\\%")
+            .replace("_", "\\_")
+        )
+        pattern = f"%{escaped}%"
+
+        sql = (
+            "SELECT id, namespace, key, value, source, version, created_at, updated_at "
+            "FROM memory_records WHERE deleted_at IS NULL"
+        )
+        params: list[Any] = []
+        if ns_filter is not None:
+            sql += " AND namespace = ?"
+            params.append(ns_filter)
+        if escaped:
+            sql += " AND (key LIKE ? ESCAPE '\\' OR value LIKE ? ESCAPE '\\' OR namespace LIKE ? ESCAPE '\\')"
+            params.extend([pattern, pattern, pattern])
+        sql += " ORDER BY updated_at DESC LIMIT ?"
+        params.append(bounded_limit)
+
+        with self._connect(readonly=True) as conn:
+            rows = conn.execute(sql, params).fetchall()
+        namespaces = self.list_namespaces()
+        records = [
+            {
+                "id": r["id"],
+                "namespace": r["namespace"],
+                "key": r["key"],
+                "value": r["value"],
+                "source": r["source"],
+                "version": r["version"],
+                "created_at": r["created_at"],
+                "updated_at": r["updated_at"],
+                "untrusted_data": True,
+            }
+            for r in rows
+        ]
+        self._audit.record(
+            "memory.list",
+            outcome="ok",
+            details={"namespace": ns_filter or "all", "count": len(records)},
+        )
+        return {
+            "namespaces": namespaces,
+            "count": len(records),
+            "records": records,
+        }
+
     def get(self, namespace: str, record_id: str) -> dict[str, Any]:
         """Fetch one active record by ID strictly scoped to namespace."""
         ns = validate_namespace(namespace)

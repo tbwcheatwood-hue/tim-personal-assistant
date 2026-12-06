@@ -1710,6 +1710,7 @@ name = "tim-mcp-bridge"
 version = "0.2.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cryptography" },
     { name = "google-genai" },
     { name = "httpx" },
     { name = "keyring" },
@@ -1741,6 +1742,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cryptography", specifier = ">=43.0.0" },
     { name = "faster-whisper", marker = "extra == 'voice'", specifier = ">=1.1.0" },
     { name = "google-genai", specifier = ">=3.5.0" },
     { name = "httpx", specifier = ">=0.27.0" },

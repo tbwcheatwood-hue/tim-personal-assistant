@@ -4,7 +4,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const KEYRING_SERVICE: &str = "tim-mcp-bridge";
-const ALLOWED_SECRET_NAMES: [&str; 2] = ["gemini_api_key", "temu_borg_api_key"];
+const ALLOWED_SECRET_NAMES: [&str; 5] = [
+    "gemini_api_key",
+    "temu_borg_api_key",
+    "email_imap_password",
+    "email_gmail_oauth_token",
+    "peer_sync_token",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecretStatus {
@@ -14,12 +20,32 @@ pub struct SecretStatus {
     pub masked_hint: Option<String>,
 }
 
-pub fn validate_secret_name(name: &str) -> Result<&'static str, String> {
+fn is_valid_mcp_token_name(trimmed: &str) -> bool {
+    let Some(suffix) = trimmed.strip_prefix("mcp_token_") else {
+        return false;
+    };
+    if suffix.is_empty() || suffix.len() > 32 {
+        return false;
+    }
+    let mut chars = suffix.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
+}
+
+pub fn validate_secret_name(name: &str) -> Result<String, String> {
     let trimmed = name.trim();
     for allowed in ALLOWED_SECRET_KEYS_ITER() {
         if trimmed == allowed {
-            return Ok(allowed);
+            return Ok(allowed.to_string());
         }
+    }
+    if is_valid_mcp_token_name(trimmed) {
+        return Ok(trimmed.to_string());
     }
     Err(format!("Unsupported secret key name: {trimmed}"))
 }
@@ -110,15 +136,15 @@ pub fn set_secret_with_fallback(
 
     let hint = mask_secret_hint(trimmed);
 
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, canonical) {
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &canonical) {
         if entry.set_password(trimmed).is_ok() {
             // Remove any stale fallback value when OS keyring succeeded.
             let mut map = read_fallback_map(fallback_path);
-            if map.remove(canonical).is_some() {
+            if map.remove(&canonical).is_some() {
                 let _ = write_fallback_map(fallback_path, &map);
             }
             return Ok(SecretStatus {
-                name: canonical.to_string(),
+                name: canonical,
                 configured: true,
                 source: "keyring".to_string(),
                 masked_hint: hint,
@@ -127,11 +153,11 @@ pub fn set_secret_with_fallback(
     }
 
     let mut map = read_fallback_map(fallback_path);
-    map.insert(canonical.to_string(), trimmed.to_string());
+    map.insert(canonical.clone(), trimmed.to_string());
     write_fallback_map(fallback_path, &map)?;
 
     Ok(SecretStatus {
-        name: canonical.to_string(),
+        name: canonical,
         configured: true,
         source: "config_0600".to_string(),
         masked_hint: hint,
@@ -148,15 +174,15 @@ pub fn clear_secret_with_fallback(
     fallback_path: &Path,
 ) -> Result<SecretStatus, String> {
     let canonical = validate_secret_name(name)?;
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, canonical) {
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &canonical) {
         let _ = entry.delete_credential();
     }
     let mut map = read_fallback_map(fallback_path);
-    if map.remove(canonical).is_some() {
+    if map.remove(&canonical).is_some() {
         write_fallback_map(fallback_path, &map)?;
     }
     Ok(SecretStatus {
-        name: canonical.to_string(),
+        name: canonical,
         configured: false,
         source: "none".to_string(),
         masked_hint: None,
@@ -170,11 +196,11 @@ pub fn clear_secret(name: &str) -> Result<SecretStatus, String> {
 
 pub fn get_secret_status_with_fallback(name: &str, fallback_path: &Path) -> Result<SecretStatus, String> {
     let canonical = validate_secret_name(name)?;
-    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, canonical) {
+    if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &canonical) {
         if let Ok(pw) = entry.get_password() {
             if !pw.trim().is_empty() {
                 return Ok(SecretStatus {
-                    name: canonical.to_string(),
+                    name: canonical,
                     configured: true,
                     source: "keyring".to_string(),
                     masked_hint: mask_secret_hint(&pw),
@@ -183,10 +209,10 @@ pub fn get_secret_status_with_fallback(name: &str, fallback_path: &Path) -> Resu
         }
     }
     let map = read_fallback_map(fallback_path);
-    if let Some(pw) = map.get(canonical) {
+    if let Some(pw) = map.get(&canonical) {
         if !pw.trim().is_empty() {
             return Ok(SecretStatus {
-                name: canonical.to_string(),
+                name: canonical,
                 configured: true,
                 source: "config_0600".to_string(),
                 masked_hint: mask_secret_hint(pw),
@@ -194,7 +220,7 @@ pub fn get_secret_status_with_fallback(name: &str, fallback_path: &Path) -> Resu
         }
     }
     Ok(SecretStatus {
-        name: canonical.to_string(),
+        name: canonical,
         configured: false,
         source: "none".to_string(),
         masked_hint: None,
@@ -206,6 +232,35 @@ pub fn get_secret_status(name: &str) -> Result<SecretStatus, String> {
     get_secret_status_with_fallback(name, &fallback)
 }
 
+fn collect_mcp_token_keys(fallback_path: Option<&Path>, fallback_map: &HashMap<String, String>) -> Vec<String> {
+    let mut keys = Vec::new();
+    for k in fallback_map.keys() {
+        if is_valid_mcp_token_name(k) && !keys.contains(k) {
+            keys.push(k.clone());
+        }
+    }
+    if let Some(fb) = fallback_path {
+        if let Some(parent) = fb.parent() {
+            let mcp_cfg = parent.join("mcp_servers.json");
+            if let Ok(raw) = fs::read_to_string(mcp_cfg) {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(arr) = parsed.get("servers").and_then(|v| v.as_array()) {
+                        for entry in arr {
+                            if let Some(id) = entry.get("server_id").and_then(|v| v.as_str()) {
+                                let candidate = format!("mcp_token_{id}");
+                                if is_valid_mcp_token_name(&candidate) && !keys.contains(&candidate) {
+                                    keys.push(candidate);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
 pub fn load_all_secrets_for_bridge() -> HashMap<String, String> {
     let mut out = HashMap::new();
     let fallback = default_fallback_path().ok();
@@ -214,18 +269,25 @@ pub fn load_all_secrets_for_bridge() -> HashMap<String, String> {
         .map(read_fallback_map)
         .unwrap_or_default();
 
-    for key in ALLOWED_SECRET_NAMES {
-        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, key) {
+    let mut all_keys: Vec<String> = ALLOWED_SECRET_NAMES.iter().map(|s| s.to_string()).collect();
+    for mcp_key in collect_mcp_token_keys(fallback.as_deref(), &fallback_map) {
+        if !all_keys.contains(&mcp_key) {
+            all_keys.push(mcp_key);
+        }
+    }
+
+    for key in all_keys {
+        if let Ok(entry) = keyring::Entry::new(KEYRING_SERVICE, &key) {
             if let Ok(pw) = entry.get_password() {
                 if !pw.trim().is_empty() {
-                    out.insert(key.to_string(), pw.trim().to_string());
+                    out.insert(key, pw.trim().to_string());
                     continue;
                 }
             }
         }
-        if let Some(pw) = fallback_map.get(key) {
+        if let Some(pw) = fallback_map.get(&key) {
             if !pw.trim().is_empty() {
-                out.insert(key.to_string(), pw.trim().to_string());
+                out.insert(key, pw.trim().to_string());
             }
         }
     }
@@ -241,6 +303,19 @@ mod tests {
         assert_eq!(mask_secret_hint("short"), None);
         assert_eq!(mask_secret_hint("AIzaSy123456abcd"), Some("...abcd".to_string()));
         assert!(validate_secret_name("arbitrary_key").is_err());
+        assert_eq!(
+            validate_secret_name("email_imap_password").as_deref(),
+            Ok("email_imap_password")
+        );
+        assert_eq!(
+            validate_secret_name("peer_sync_token").as_deref(),
+            Ok("peer_sync_token")
+        );
+        assert_eq!(
+            validate_secret_name("mcp_token_filesystem").as_deref(),
+            Ok("mcp_token_filesystem")
+        );
+        assert!(validate_secret_name("mcp_token_BAD!").is_err());
 
         let tmp_dir = std::env::temp_dir().join("tim_assistant_secrets_test");
         let _ = fs::remove_dir_all(&tmp_dir);

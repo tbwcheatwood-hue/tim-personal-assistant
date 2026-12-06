@@ -235,6 +235,13 @@ ALLOWLISTED_SERVICES: dict[str, ServiceSpec] = {
         health_path="/health",
         models_path="/v1/voices",
     ),
+    "email-triage": ServiceSpec(
+        service_id="email-triage",
+        owner="personal-mail",
+        permission_scope="read-only:search,unread,thread;controlled-action:email_create_draft",
+        health_path="",
+        models_path="",
+    ),
 }
 
 
@@ -649,3 +656,254 @@ async def bounded_private_http_get_json(
         headers=headers,
         client_factory=client_factory,
     )
+
+
+MCP_SERVER_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+VAULT_NAMESPACE_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+_DISALLOWED_MCP_SHELLS = frozenset(
+    {
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "fish",
+        "csh",
+        "tcsh",
+        "ksh",
+        "cmd",
+        "cmd.exe",
+        "powershell",
+        "powershell.exe",
+        "pwsh",
+    }
+)
+_BLOCKED_VAULT_SYSTEM_PREFIXES = (
+    "/etc",
+    "/proc",
+    "/sys",
+    "/dev",
+    "/boot",
+    "/root",
+    "/var",
+    "/usr",
+    "/bin",
+    "/sbin",
+    "/lib",
+    "/lib64",
+)
+_BLOCKED_VAULT_SEGMENT_NAMES = frozenset(
+    {
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".kube",
+        ".docker",
+        ".pki",
+        ".mozilla",
+        ".thunderbird",
+        ".1password",
+    }
+)
+_HOSTNAME_RE = re.compile(
+    r"^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*"
+    r"[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$"
+)
+
+
+def _is_loopback_private_or_tailscale_ip(ip_obj: ipaddress._BaseAddress) -> bool:
+    if ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_link_local:
+        return False
+    if ip_obj.is_loopback:
+        return True
+    if isinstance(ip_obj, ipaddress.IPv4Address) and ip_obj in TAILSCALE_CGNAT_NET:
+        return True
+    if ip_obj.is_private:
+        return True
+    return False
+
+
+def validate_mcp_server_id(server_id: str) -> str:
+    """Validate an external MCP server identifier."""
+    candidate = str(server_id or "").strip()
+    if not MCP_SERVER_ID_RE.fullmatch(candidate):
+        raise PolicyViolationError(
+            "Invalid mcp server_id (expected lowercase alphanumeric, '-' or '_', 1-32 chars)"
+        )
+    return candidate
+
+
+def validate_vault_namespace(namespace: str) -> str:
+    """Validate a local knowledge vault collection namespace."""
+    candidate = str(namespace or "").strip()
+    if not VAULT_NAMESPACE_RE.fullmatch(candidate):
+        raise PolicyViolationError(
+            "Invalid vault namespace (expected lowercase alphanumeric, '-' or '_', 1-32 chars)"
+        )
+    return candidate
+
+
+def validate_mcp_stdio_command(
+    command: str, args: list[str] | tuple[str, ...] | None = None
+) -> tuple[str, list[str]]:
+    """Validate an external MCP stdio executable and argv without allowing shells."""
+    cmd = str(command or "").strip()
+    if not cmd or len(cmd) > 512 or "\x00" in cmd or "\n" in cmd or "\r" in cmd:
+        raise PolicyViolationError("Invalid MCP stdio command")
+    if Path(cmd).parts and ".." in Path(cmd).parts:
+        raise PolicyViolationError("MCP stdio command cannot contain '..' segments")
+    exe_name = Path(cmd).name.lower()
+    if exe_name in _DISALLOWED_MCP_SHELLS:
+        raise PolicyViolationError(
+            f"MCP stdio command '{exe_name}' is blocked; configure the target binary directly"
+        )
+    raw_args = list(args or ())
+    if len(raw_args) > 64:
+        raise PolicyViolationError("MCP stdio args exceed maximum count of 64")
+    clean_args: list[str] = []
+    for item in raw_args:
+        if not isinstance(item, str):
+            raise PolicyViolationError("All MCP stdio args must be strings")
+        if "\x00" in item or "\n" in item or "\r" in item or len(item) > 2048:
+            raise PolicyViolationError("Invalid MCP stdio argument")
+        clean_args.append(item)
+    return cmd, clean_args
+
+
+def validate_mcp_http_url(url: str) -> str:
+    """Validate an external MCP Streamable HTTP endpoint URL."""
+    raw = str(url or "").strip()
+    if not raw or len(raw) > 512 or any(ch.isspace() for ch in raw):
+        raise PolicyViolationError("Invalid MCP HTTP URL")
+    parsed = urlsplit(raw)
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"}:
+        raise PolicyViolationError("MCP URL scheme must be http or https")
+    if parsed.username or parsed.password or parsed.fragment:
+        raise PolicyViolationError("MCP URL must not contain userinfo or fragments")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise PolicyViolationError("MCP URL requires a hostname")
+    if host in LOOPBACK_HOSTS:
+        return parsed.geturl()
+    try:
+        ip_obj = ipaddress.ip_address(host)
+    except ValueError:
+        if not _HOSTNAME_RE.fullmatch(host):
+            raise PolicyViolationError("MCP URL hostname is invalid")
+        if scheme != "https":
+            raise PolicyViolationError(
+                "Plain HTTP MCP endpoints are restricted to loopback, RFC1918, or Tailscale CGNAT hosts"
+            )
+        return parsed.geturl()
+
+    if ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_link_local:
+        raise PolicyViolationError("MCP URL target IP is forbidden")
+    if scheme == "http" and not _is_loopback_private_or_tailscale_ip(ip_obj):
+        raise PolicyViolationError(
+            "Plain HTTP MCP endpoints are restricted to loopback, RFC1918, or Tailscale CGNAT hosts"
+        )
+    return parsed.geturl()
+
+
+def validate_vault_folder_path(raw_path: str | Path) -> Path:
+    """Validate an explicitly selected local Knowledge Vault folder path."""
+    text = str(raw_path or "").strip()
+    if not text or "\x00" in text or "://" in text:
+        raise PolicyViolationError("Invalid vault folder path")
+    candidate = Path(text)
+    if ".." in candidate.parts:
+        raise PolicyViolationError("Vault folder path must not contain traversal segments ('..')")
+    expanded = candidate.expanduser()
+    if expanded.is_symlink():
+        raise PolicyViolationError("Vault folder root must not be a symlink")
+    resolved = expanded.resolve()
+    if not resolved.exists() or not resolved.is_dir():
+        raise PolicyViolationError(f"Vault folder does not exist or is not a directory: {resolved}")
+    posix = resolved.as_posix().rstrip("/") or "/"
+    if posix == "/":
+        raise PolicyViolationError("Filesystem root '/' cannot be indexed in Knowledge Vault")
+    home_dir = Path.home().resolve()
+    if resolved == home_dir:
+        raise PolicyViolationError(
+            "Home root cannot be indexed directly; select a dedicated subfolder"
+        )
+    for prefix in _BLOCKED_VAULT_SYSTEM_PREFIXES:
+        if posix == prefix or posix.startswith(prefix + "/"):
+            raise PolicyViolationError(f"System directory cannot be indexed: {posix}")
+    for part in resolved.parts:
+        if part in _BLOCKED_VAULT_SEGMENT_NAMES:
+            raise PolicyViolationError(f"Sensitive credential directory cannot be indexed: {part}")
+    if (home_dir / ".config").resolve() in (resolved, *resolved.parents):
+        if resolved.name in {"gcloud", "gh", "op", "1Password"}:
+            raise PolicyViolationError(f"Sensitive config directory cannot be indexed: {posix}")
+    return resolved
+
+
+def validate_imap_host(host: str) -> str:
+    """Validate an IMAP hostname or IP while rejecting unspecified/link-local targets."""
+    candidate = str(host or "").strip().lower()
+    if (
+        not candidate
+        or len(candidate) > 253
+        or any(ch.isspace() for ch in candidate)
+        or "/" in candidate
+        or ":" in candidate
+    ):
+        raise PolicyViolationError("Invalid IMAP hostname")
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+    except ValueError:
+        if not _HOSTNAME_RE.fullmatch(candidate):
+            raise PolicyViolationError("Invalid IMAP hostname format")
+        return candidate
+    if ip_obj.is_unspecified or ip_obj.is_multicast or ip_obj.is_link_local:
+        raise PolicyViolationError("Forbidden IMAP IP target")
+    return candidate
+
+
+def validate_tailscale_bind_host(host: str) -> str:
+    """Validate peer sync bind host: strictly loopback, RFC1918, or Tailscale CGNAT."""
+    candidate = str(host or "").strip().strip("[]").lower()
+    if not candidate:
+        raise PolicyViolationError("Peer sync bind host is required")
+    if candidate == "localhost":
+        return "127.0.0.1"
+    try:
+        ip_obj = ipaddress.ip_address(candidate)
+    except ValueError as exc:
+        raise PolicyViolationError(
+            "Peer sync bind host must be a loopback, RFC1918, or Tailscale CGNAT IP"
+        ) from exc
+    if not _is_loopback_private_or_tailscale_ip(ip_obj):
+        raise PolicyViolationError(
+            "Peer sync bind host must be loopback, RFC1918, or within 100.64.0.0/10"
+        )
+    return str(ip_obj)
+
+
+def validate_tailscale_peer_url(url: str) -> str:
+    """Validate peer sync URL: strictly loopback, RFC1918, or Tailscale CGNAT 100.64.0.0/10."""
+    raw = str(url or "").strip()
+    if not raw or len(raw) > 256 or any(ch.isspace() for ch in raw):
+        raise PolicyViolationError("Invalid peer sync URL")
+    parsed = urlsplit(raw)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise PolicyViolationError("Peer sync URL must use http or https")
+    if parsed.username or parsed.password or parsed.fragment:
+        raise PolicyViolationError("Peer sync URL cannot include userinfo or fragments")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise PolicyViolationError("Peer sync URL requires a host")
+    if host not in LOOPBACK_HOSTS:
+        try:
+            ip_obj = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise PolicyViolationError(
+                "Peer sync host must be localhost, loopback, RFC1918, or Tailscale 100.64.0.0/10 IP"
+            ) from exc
+        if not _is_loopback_private_or_tailscale_ip(ip_obj):
+            raise PolicyViolationError(
+                "Peer sync host is outside loopback, RFC1918, and Tailscale 100.64.0.0/10"
+            )
+    return parsed.geturl()
+

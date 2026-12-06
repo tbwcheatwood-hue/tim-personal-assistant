@@ -27,6 +27,21 @@ export const MessageItem: React.FC<{ msg: ChatMessage }> = React.memo(({ msg }) 
               {msg.provider}/{msg.model}
             </code>
           ) : null}
+          {msg.routing_mode ? (
+            <span className="badge badge-neutral" data-testid="message-routing-badge">
+              {msg.routing_mode}
+              {msg.routing_reason ? ` · ${msg.routing_reason}` : ""}
+            </span>
+          ) : null}
+          {msg.usage ? (
+            <span className="muted-note mono">
+              {msg.usage.total_tokens} tok
+              {msg.usage.tokens_per_sec > 0 ? ` · ${msg.usage.tokens_per_sec} t/s` : ""}
+              {msg.usage.estimated_cost_usd > 0
+                ? ` · $${msg.usage.estimated_cost_usd.toFixed(4)}`
+                : ""}
+            </span>
+          ) : null}
           {msg.streaming ? <span className="badge badge-simulated">streaming</span> : null}
           {msg.stopped ? (
             <span className="badge badge-stale" data-testid="message-stopped-badge">

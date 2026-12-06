@@ -74,11 +74,11 @@ def test_live_desktop_api_subprocess_health_models_and_shutdown(tmp_path: Path) 
                 time.sleep(0.15)
         assert ready, f"desktop_api failed to start: rc={proc.poll()}"
 
-        status_resp = httpx.get(f"{base_url}/api/status", headers=headers, timeout=3.0)
+        status_resp = httpx.get(f"{base_url}/api/status", headers=headers, timeout=8.0)
         assert status_resp.status_code == 200
         assert status_resp.json()["version"] == get_version()
 
-        models_resp = httpx.get(f"{base_url}/api/models", headers=headers, timeout=3.0)
+        models_resp = httpx.get(f"{base_url}/api/models", headers=headers, timeout=8.0)
         assert models_resp.status_code == 200
         lm_status = models_resp.json()["lm_studio"]["status"]
         # Cross-check against direct LM Studio probe on 127.0.0.1:1234

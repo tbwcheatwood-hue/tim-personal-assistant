@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { Plus, RefreshCw, UploadCloud } from "lucide-react";
+import { PanelLeftClose, PanelLeftOpen, Plus, RefreshCw, UploadCloud } from "lucide-react";
 import { chatStore, useChatSelector } from "../stores/chatStore";
+import { layoutStore, useLayoutSelector } from "../stores/layoutStore";
 import { useSettingsSelector } from "../stores/settingsStore";
+import { threadStore } from "../stores/threadStore";
 import { AttachmentPreviewModal } from "./AttachmentPreviewModal";
 import { ChatComposer } from "./ChatComposer";
 import { MessageList } from "./MessageList";
+import { ThreadsSidebar } from "./ThreadsSidebar";
 import { VoiceBar } from "./VoiceBar";
 
 export const ChatWorkspace: React.FC = React.memo(() => {
@@ -14,6 +17,7 @@ export const ChatWorkspace: React.FC = React.memo(() => {
   const provider = useChatSelector((s) => s.provider);
   const model = useChatSelector((s) => s.model);
   const sttHotkey = useSettingsSelector((s) => s.settingsData?.settings.stt_hotkey);
+  const threadsCollapsed = useLayoutSelector((s) => s.threadsSidebarCollapsed);
   const [dragActive, setDragActive] = useState(false);
 
   useEffect(() => {
@@ -70,12 +74,33 @@ export const ChatWorkspace: React.FC = React.memo(() => {
   };
 
   return (
-    <section className="chat-layout" aria-label="Assistant Chat" data-testid="chat-workspace">
-      <div className="card chat-toolbar">
-        <div className="safety-left">
-          <label htmlFor="model-select">
-            <strong>Model</strong>
-          </label>
+    <section
+      className={`chat-shell ${threadsCollapsed ? "threads-collapsed" : ""}`}
+      aria-label="Assistant Chat"
+      data-testid="chat-workspace"
+    >
+      {!threadsCollapsed ? <ThreadsSidebar /> : null}
+
+      <div className="chat-layout">
+        <div className="card chat-toolbar">
+          <div className="safety-left">
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => layoutStore.toggleThreadsSidebar()}
+              data-testid="toggle-threads-btn"
+              title="Toggle Threads Sidebar (Ctrl+Shift+T)"
+            >
+              {threadsCollapsed ? (
+                <PanelLeftOpen size={13} aria-hidden="true" />
+              ) : (
+                <PanelLeftClose size={13} aria-hidden="true" />
+              )}
+              <span>Threads</span>
+            </button>
+            <label htmlFor="model-select">
+              <strong>Model</strong>
+            </label>
           <select
             id="model-select"
             className="select-input"
@@ -143,7 +168,7 @@ export const ChatWorkspace: React.FC = React.memo(() => {
         <button
           type="button"
           className="btn btn-sm"
-          onClick={() => chatStore.newSession()}
+          onClick={() => void threadStore.createNewThread()}
           data-testid="new-session-btn"
         >
           <Plus size={12} aria-hidden="true" />
@@ -210,6 +235,7 @@ export const ChatWorkspace: React.FC = React.memo(() => {
       ) : null}
 
       <AttachmentPreviewModal />
+      </div>
     </section>
   );
 });

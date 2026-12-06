@@ -20,8 +20,11 @@ from bridge.policy import (
     DEFAULT_TEMU_BORG_URL,
     BridgeConfig,
     PolicyViolationError,
+    validate_imap_host,
     validate_kayock_voice_url,
     validate_loopback_url,
+    validate_tailscale_bind_host,
+    validate_tailscale_peer_url,
     validate_temu_borg_url,
 )
 from bridge.policy_patterns import contains_secret_like_material
@@ -33,9 +36,11 @@ AVAILABLE_ADAPTERS: tuple[str, ...] = (
     "calendar-tasks",
     "voice",
     "kayock-voice",
+    "email-triage",
 )
 WHISPER_MODEL_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,64}$")
 VOICE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+HHMM_RE = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")
 MAX_SETTINGS_BYTES = 64 * 1024
 
 
@@ -111,6 +116,51 @@ class UserSettings(BaseModel):
     theme: Literal["dark-high-contrast", "dark-slate"] = "dark-high-contrast"
     font_scale: Literal["normal", "large"] = "normal"
     launch_on_startup: bool = False
+    minimize_to_tray: bool = False
+    quick_summon_hotkey: str = "Alt+Space"
+    alerts_enabled: bool = True
+    alert_calendar_enabled: bool = True
+    alert_calendar_lead_minutes: int = Field(default=15, ge=1, le=120)
+    alert_cpu_temp_enabled: bool = True
+    alert_cpu_temp_c: float = Field(default=85.0, ge=40.0, le=115.0)
+    alert_gpu_temp_enabled: bool = True
+    alert_gpu_temp_c: float = Field(default=85.0, ge=40.0, le=115.0)
+    alert_disk_enabled: bool = True
+    alert_disk_percent: float = Field(default=90.0, ge=50.0, le=99.0)
+    alert_node_unreachable_enabled: bool = True
+    alert_cooldown_minutes: int = Field(default=30, ge=1, le=1440)
+    alert_quiet_hours_enabled: bool = False
+    alert_quiet_start: str = "22:00"
+    alert_quiet_end: str = "07:00"
+    daily_briefing_enabled: bool = False
+    daily_briefing_time: str = "08:30"
+    # Phase 2: Local Knowledge Vault
+    vault_embedding_model: str = "text-embedding-nomic-embed-text-v1.5"
+    vault_chunk_size: int = Field(default=1200, ge=300, le=4000)
+    # Phase 3: Smart Model Router & Usage Cost Telemetry
+    routing_mode: Literal["manual", "auto_smart", "local_only_strict"] = "manual"
+    routing_fallback_chain: list[Literal["temu-borg", "lm-studio", "gemini"]] = Field(
+        default_factory=lambda: ["temu-borg", "lm-studio", "gemini"]
+    )
+    gemini_input_cost_per_1m: float = Field(default=0.35, ge=0.0, le=500.0)
+    gemini_output_cost_per_1m: float = Field(default=1.05, ge=0.0, le=500.0)
+    # Phase 4: Snap-to-Chat Global Hotkey
+    snap_to_chat_hotkey: str = "Alt+Shift+S"
+    # Phase 5: Email Triage Adapter (Disabled by Default)
+    email_triage_enabled: bool = False
+    email_triage_provider: Literal["imap", "gmail"] = "imap"
+    email_imap_host: str = ""
+    email_imap_port: int = Field(default=993, ge=1, le=65535)
+    email_imap_username: str = ""
+    email_imap_use_ssl: bool = True
+    email_gmail_address: str = ""
+    email_triage_max_fetch: int = Field(default=15, ge=1, le=50)
+    # Phase 6: Tailscale Peer Sync (Disabled by Default)
+    peer_sync_enabled: bool = False
+    peer_sync_bind_host: str = "127.0.0.1"
+    peer_sync_port: int = Field(default=8770, ge=1024, le=65535)
+    peer_sync_target_url: str = ""
+    peer_sync_node_name: str = ""
 
     @field_validator("default_gemini_model")
     @classmethod
@@ -196,6 +246,78 @@ class UserSettings(BaseModel):
             raise ValueError("voice_input_device identifier exceeds 64 characters")
         return cleaned
 
+    @field_validator("quick_summon_hotkey", "snap_to_chat_hotkey")
+    @classmethod
+    def _validate_quick_summon_hotkey(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or len(cleaned) > 32:
+            raise ValueError("Hotkey must be 1..32 characters")
+        return cleaned
+
+    @field_validator("vault_embedding_model")
+    @classmethod
+    def _validate_vault_embedding_model(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) > 96 or any(ch.isspace() for ch in cleaned):
+            raise ValueError("Invalid vault_embedding_model identifier")
+        return cleaned
+
+    @field_validator("routing_fallback_chain")
+    @classmethod
+    def _validate_fallback_chain(
+        cls, value: list[Literal["temu-borg", "lm-studio", "gemini"]]
+    ) -> list[Literal["temu-borg", "lm-studio", "gemini"]]:
+        seen: list[Literal["temu-borg", "lm-studio", "gemini"]] = []
+        for item in value:
+            if item not in seen:
+                seen.append(item)
+        return seen or ["temu-borg", "lm-studio", "gemini"]
+
+    @field_validator("email_imap_host")
+    @classmethod
+    def _validate_email_imap_host(cls, value: str) -> str:
+        cleaned = str(value or "").strip().lower()
+        if not cleaned:
+            return ""
+        return validate_imap_host(cleaned)
+
+    @field_validator("email_imap_username", "email_gmail_address")
+    @classmethod
+    def _validate_email_address(cls, value: str) -> str:
+        cleaned = str(value or "").strip()
+        if len(cleaned) > 160 or any(ch.isspace() for ch in cleaned):
+            raise ValueError("Invalid email username/address")
+        return cleaned
+
+    @field_validator("peer_sync_bind_host")
+    @classmethod
+    def _validate_peer_bind(cls, value: str) -> str:
+        return validate_tailscale_bind_host(value)
+
+    @field_validator("peer_sync_target_url")
+    @classmethod
+    def _validate_peer_url(cls, value: str) -> str:
+        cleaned = str(value or "").strip()
+        if not cleaned:
+            return ""
+        return validate_tailscale_peer_url(cleaned)
+
+    @field_validator("peer_sync_node_name")
+    @classmethod
+    def _validate_peer_node_name(cls, value: str) -> str:
+        cleaned = str(value or "").strip()
+        if len(cleaned) > 64:
+            raise ValueError("peer_sync_node_name exceeds 64 characters")
+        return cleaned
+
+    @field_validator("alert_quiet_start", "alert_quiet_end", "daily_briefing_time")
+    @classmethod
+    def _validate_hhmm(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not HHMM_RE.fullmatch(cleaned):
+            raise ValueError("Time field must use 24h HH:MM format")
+        return cleaned
+
     @model_validator(mode="after")
     def _reject_secrets(self) -> UserSettings:
         for field_name in (
@@ -208,6 +330,12 @@ class UserSettings(BaseModel):
             "voice_input_device",
             "whisper_model",
             "stt_hotkey",
+            "quick_summon_hotkey",
+            "snap_to_chat_hotkey",
+            "email_imap_username",
+            "email_gmail_address",
+            "peer_sync_target_url",
+            "peer_sync_node_name",
         ):
             val = getattr(self, field_name)
             if isinstance(val, str) and contains_secret_like_material(val):

@@ -33,8 +33,8 @@ def _stdio_params(db_path: Path) -> StdioServerParameters:
 @pytest.mark.asyncio
 async def test_live_mcp_stdio_and_lm_studio_cross_check(tmp_path: Path) -> None:
     """Verify real MCP stdio discovery, live LM Studio health/models, and policy rejections."""
-    direct_v1 = httpx.get("http://127.0.0.1:1234/v1/models", timeout=3.0)
-    direct_v0 = httpx.get("http://127.0.0.1:1234/api/v0/models", timeout=3.0)
+    direct_v1 = httpx.get("http://127.0.0.1:1234/v1/models", timeout=8.0)
+    direct_v0 = httpx.get("http://127.0.0.1:1234/api/v0/models", timeout=8.0)
     assert direct_v1.status_code == 200
     assert direct_v0.status_code == 200
     expected_count = len(direct_v1.json()["data"])

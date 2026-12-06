@@ -1,10 +1,13 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { Command } from "lucide-react";
+import { bridgeApi } from "../api";
+import { alertStore } from "../stores/alertStore";
 import { approvalStore } from "../stores/approvalStore";
 import { chatStore, useChatSelector } from "../stores/chatStore";
 import { layoutStore, useLayoutSelector } from "../stores/layoutStore";
 import { settingsStore } from "../stores/settingsStore";
 import { telemetryStore, useTelemetrySelector } from "../stores/telemetryStore";
+import { threadStore } from "../stores/threadStore";
 
 interface PaletteItem {
   id: string;
@@ -55,6 +58,91 @@ export const CommandPalette: React.FC = React.memo(() => {
         category: "Navigation",
         keywords: "chat assistant messages",
         run: () => layoutStore.setActiveTab("chat")
+      },
+      {
+        id: "view-calendar",
+        label: "Switch View: Calendar & Tasks",
+        category: "Navigation",
+        keywords: "calendar tasks agenda schedule briefing",
+        run: () => layoutStore.setActiveTab("calendar")
+      },
+      {
+        id: "view-homelab",
+        label: "Switch View: Homelab & Nodes",
+        category: "Navigation",
+        keywords: "homelab nodes gpu cpu vram temu borg services",
+        run: () => layoutStore.setActiveTab("homelab")
+      },
+      {
+        id: "view-memory",
+        label: "Switch View: Shared Memory",
+        category: "Navigation",
+        keywords: "memory facts namespaces database",
+        run: () => layoutStore.setActiveTab("memory")
+      },
+      {
+        id: "view-vault",
+        label: "Switch View: Local Knowledge Vault",
+        category: "Navigation",
+        keywords: "vault rag search documents folders embeddings fts5",
+        run: () => layoutStore.setActiveTab("vault")
+      },
+      {
+        id: "capture-screen-region",
+        label: "Capture: Snap Screen Region to Chat",
+        category: "Capture",
+        keywords: "screenshot capture region snap screen image",
+        run: () => {
+          layoutStore.setActiveTab("chat");
+          void chatStore.captureScreenRegion();
+        }
+      },
+      {
+        id: "capture-clipboard",
+        label: "Capture: Attach Clipboard Context",
+        category: "Capture",
+        keywords: "clipboard paste image text context",
+        run: () => {
+          layoutStore.setActiveTab("chat");
+          void chatStore.captureClipboardContext();
+        }
+      },
+      {
+        id: "new-chat-thread",
+        label: "Chat: New Persistent Thread",
+        category: "Chat",
+        keywords: "new chat thread session",
+        run: () => {
+          layoutStore.setActiveTab("chat");
+          void threadStore.createNewThread();
+        }
+      },
+      {
+        id: "toggle-threads-sidebar",
+        label: "Chat: Toggle Threads Sidebar",
+        category: "Layout",
+        keywords: "threads sidebar history search",
+        run: () => {
+          layoutStore.setActiveTab("chat");
+          layoutStore.toggleThreadsSidebar();
+        }
+      },
+      {
+        id: "generate-daily-briefing",
+        label: "Briefing: Generate Daily Briefing",
+        category: "Briefing",
+        keywords: "daily briefing summary calendar homelab voice",
+        run: () => {
+          layoutStore.setActiveTab("calendar");
+          void alertStore.refreshBriefing();
+        }
+      },
+      {
+        id: "toggle-quick-summon",
+        label: "Window: Toggle Quick-Summon Bar",
+        category: "Window",
+        keywords: "quick summon bar popup hotkey",
+        run: () => void bridgeApi.toggleQuickSummon?.()
       },
       {
         id: "view-approvals",

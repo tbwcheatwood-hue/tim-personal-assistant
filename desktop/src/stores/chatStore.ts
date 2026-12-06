@@ -5,15 +5,18 @@ import type {
   AttachmentPreview,
   ChatMessage,
   ChatStreamEvent,
+  ChatThreadDetail,
   ChatToolTrace,
   ModelsResponse,
   ProviderId,
+  RoutingMode,
   VoiceStatus,
   VoiceTTSPreview
 } from "../types";
 import { approvalStore } from "./approvalStore";
 import { settingsStore } from "./settingsStore";
 import { telemetryStore } from "./telemetryStore";
+import { threadStore } from "./threadStore";
 
 export interface DraftInjection {
   seq: number;
@@ -38,6 +41,8 @@ export interface ChatState {
   ttsPlaying: boolean;
   lastTranscript: string;
   draftInjection: DraftInjection | null;
+  vaultNamespace: string | null;
+  routingModeOverride: RoutingMode | null;
 }
 
 function createDefaultState(): ChatState {
@@ -58,7 +63,9 @@ function createDefaultState(): ChatState {
     ttsPreview: null,
     ttsPlaying: false,
     lastTranscript: "",
-    draftInjection: null
+    draftInjection: null,
+    vaultNamespace: null,
+    routingModeOverride: null
   };
 }
 
@@ -100,6 +107,9 @@ function updateState(patch: Partial<ChatState>): void {
 
 export function inferToolAdapter(toolName: string): string {
   const name = toolName.toLowerCase();
+  if (name.startsWith("mcp_")) return "mcp-hub";
+  if (name.startsWith("vault_")) return "vault";
+  if (name.startsWith("email_triage") || name.startsWith("email_")) return "email-triage";
   if (name.startsWith("temu_borg")) return "temu-borg";
   if (name.includes("lm_studio") || name.includes("lmstudio")) return "lm-studio";
   if (name.startsWith("homelab")) return "homelab";
@@ -173,12 +183,50 @@ export const chatStore = {
       void this.stopStreaming();
     }
     void bridgeApi.clearAttachments().catch(() => {});
+    threadStore.setActiveThreadId(null);
     updateState({
       sessionId: null,
       messages: [],
       pendingAttachments: [],
       previewAttachment: null,
       previewLoading: false
+    });
+  },
+
+  loadThread(thread: ChatThreadDetail): void {
+    if (state.streaming) {
+      void this.stopStreaming();
+    }
+    const nextProvider: ProviderId =
+      thread.provider === "lm-studio" || thread.provider === "temu-borg"
+        ? thread.provider
+        : "gemini";
+    const loadedMessages: ChatMessage[] = (thread.messages ?? []).map((m) => ({
+      id: m.id,
+      role: m.role,
+      content: m.content,
+      provider:
+        m.provider === "lm-studio" || m.provider === "temu-borg" || m.provider === "gemini"
+          ? m.provider
+          : nextProvider,
+      model: m.model ?? thread.model,
+      tools: Array.isArray(m.tools) ? m.tools : [],
+      attachments: Array.isArray(m.attachments) ? m.attachments : undefined,
+      warnings: Array.isArray(m.warnings) && m.warnings.length > 0 ? m.warnings : undefined,
+      error: m.error ?? undefined,
+      stopped: Boolean(m.stopped),
+      streaming: false
+    }));
+    updateState({
+      sessionId: thread.thread_id,
+      provider: nextProvider,
+      model: thread.model || state.model,
+      messages: loadedMessages,
+      pendingAttachments: [],
+      previewAttachment: null,
+      previewLoading: false,
+      streaming: false,
+      activeRequestId: null
     });
   },
 
@@ -299,6 +347,41 @@ export const chatStore = {
     updateState({ lastTranscript });
   },
 
+  setVaultNamespace(vaultNamespace: string | null): void {
+    const cleaned = vaultNamespace?.trim() || null;
+    if (state.vaultNamespace === cleaned) return;
+    updateState({ vaultNamespace: cleaned });
+  },
+
+  setRoutingModeOverride(routingModeOverride: RoutingMode | null): void {
+    if (state.routingModeOverride === routingModeOverride) return;
+    updateState({ routingModeOverride });
+  },
+
+  async captureScreenRegion(): Promise<void> {
+    telemetryStore.setErrorBanner(null);
+    try {
+      const staged = await bridgeApi.captureScreenRegion();
+      updateState({
+        pendingAttachments: mergePendingAttachments(state.pendingAttachments, [staged])
+      });
+    } catch (err) {
+      telemetryStore.setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  },
+
+  async captureClipboardContext(): Promise<void> {
+    telemetryStore.setErrorBanner(null);
+    try {
+      const staged = await bridgeApi.captureClipboardContext();
+      updateState({
+        pendingAttachments: mergePendingAttachments(state.pendingAttachments, [staged])
+      });
+    } catch (err) {
+      telemetryStore.setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  },
+
   async sendMessage(text: string): Promise<void> {
     const reqId = `req_${Date.now()}_${Math.random().toString(16).slice(2, 8)}`;
     telemetryStore.setErrorBanner(null);
@@ -340,7 +423,9 @@ export const chatStore = {
         model: state.model,
         message: text,
         sessionId: state.sessionId,
-        attachmentIds
+        attachmentIds,
+        routingMode: state.routingModeOverride,
+        vaultNamespace: state.vaultNamespace
       });
     } catch (err) {
       if (stoppedRequestIds.has(reqId)) {
@@ -405,16 +490,28 @@ export const chatStore = {
     const now = Date.now();
     const nextMessages = state.messages.map((m) => {
       if (m.id !== ev.request_id) return m;
+      if (ev.type === "session") {
+        return {
+          ...m,
+          provider: ev.provider ?? m.provider,
+          model: ev.model ?? m.model,
+          routing_mode: ev.routing_mode ?? m.routing_mode,
+          routing_reason: ev.routing_reason ?? m.routing_reason
+        };
+      }
       if (ev.type === "text_delta" && ev.text) {
         return { ...m, content: m.content + ev.text };
       }
       if (ev.type === "tool_call" && ev.call_id && ev.name) {
+        const srvId =
+          typeof ev.arguments?.server_id === "string" ? ev.arguments.server_id : undefined;
         const trace: ChatToolTrace = {
           call_id: ev.call_id,
           name: ev.name,
           arguments: ev.arguments ?? {},
           started_at_ms: now,
-          adapter: inferToolAdapter(ev.name)
+          adapter: inferToolAdapter(ev.name),
+          mcp_server_id: srvId
         };
         return {
           ...m,
@@ -428,12 +525,21 @@ export const chatStore = {
             if (t.call_id !== ev.call_id) return t;
             const latency =
               typeof t.started_at_ms === "number" ? Math.max(0, now - t.started_at_ms) : undefined;
+            const mcpTask =
+              ev.result && typeof ev.result.mcp_task === "object" && ev.result.mcp_task !== null
+                ? (ev.result.mcp_task as unknown as ChatToolTrace["mcp_task"])
+                : undefined;
+            const srvId =
+              (typeof ev.result?.server_id === "string" ? ev.result.server_id : undefined) ??
+              t.mcp_server_id;
             return {
               ...t,
               result: ev.result,
               untrusted_data: ev.untrusted_data,
               latency_ms: latency,
-              status_indicator: inferToolIndicator(ev.result)
+              status_indicator: inferToolIndicator(ev.result),
+              mcp_server_id: srvId,
+              mcp_task: mcpTask ?? t.mcp_task
             };
           })
         };
@@ -451,7 +557,15 @@ export const chatStore = {
         return { ...m, streaming: false, stopped: true };
       }
       if (ev.type === "done") {
-        return { ...m, streaming: false };
+        return {
+          ...m,
+          provider: ev.provider ?? m.provider,
+          model: ev.model ?? m.model,
+          routing_mode: ev.routing_mode ?? m.routing_mode,
+          routing_reason: ev.routing_reason ?? m.routing_reason,
+          usage: ev.usage ?? m.usage,
+          streaming: false
+        };
       }
       return m;
     });
@@ -461,12 +575,19 @@ export const chatStore = {
       ev.type === "done"
         ? nextMessages.find((m) => m.id === ev.request_id && m.role === "assistant")
         : undefined;
+    const nextSessionId = ev.session_id ?? state.sessionId;
     updateState({
-      sessionId: ev.session_id ?? state.sessionId,
+      sessionId: nextSessionId,
       messages: nextMessages,
       streaming: isFinished ? false : state.streaming,
       activeRequestId: isFinished ? null : state.activeRequestId
     });
+    if (ev.session_id) {
+      threadStore.setActiveThreadId(ev.session_id);
+    }
+    if (isFinished) {
+      void threadStore.refreshThreads();
+    }
 
     if (
       finishedMsg &&

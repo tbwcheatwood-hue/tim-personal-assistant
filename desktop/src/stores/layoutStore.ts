@@ -3,9 +3,24 @@ import { setWindowDecorations } from "../windowChrome";
 
 export type ThemePreset = "lavender-olive-copper" | "copper-slate" | "high-contrast-mono";
 export type UiScale = 90 | 100 | 115 | 130;
-export type ActiveTab = "chat" | "approvals" | "observability" | "settings";
+export type ActiveTab =
+  | "chat"
+  | "calendar"
+  | "homelab"
+  | "memory"
+  | "vault"
+  | "approvals"
+  | "observability"
+  | "settings";
 export type InspectorTab = "approvals" | "traces" | "telemetry";
-export type SettingsSection = "api" | "adapters" | "security" | "voice" | "kayock-voice" | "system";
+export type SettingsSection =
+  | "api"
+  | "adapters"
+  | "mcp-hub"
+  | "security"
+  | "voice"
+  | "kayock-voice"
+  | "system";
 
 export const UI_PREFS_STORAGE_KEY = "tim_assistant_ui_prefs_v1";
 
@@ -22,6 +37,7 @@ export interface LayoutState {
   railWidth: number;
   inspectorWidth: number;
   inspectorCollapsed: boolean;
+  threadsSidebarCollapsed: boolean;
   customTitlebar: boolean;
   activeTab: ActiveTab;
   inspectorTab: InspectorTab;
@@ -35,6 +51,7 @@ interface PersistedUiPrefs {
   railWidth?: number;
   inspectorWidth?: number;
   inspectorCollapsed?: boolean;
+  threadsSidebarCollapsed?: boolean;
   customTitlebar?: boolean;
 }
 
@@ -72,6 +89,9 @@ function loadPersistedPrefs(): PersistedUiPrefs {
     if (typeof parsed.inspectorCollapsed === "boolean") {
       prefs.inspectorCollapsed = parsed.inspectorCollapsed;
     }
+    if (typeof parsed.threadsSidebarCollapsed === "boolean") {
+      prefs.threadsSidebarCollapsed = parsed.threadsSidebarCollapsed;
+    }
     if (typeof parsed.customTitlebar === "boolean") {
       prefs.customTitlebar = parsed.customTitlebar;
     }
@@ -89,6 +109,7 @@ function buildInitialState(): LayoutState {
     railWidth: prefs.railWidth ?? DEFAULT_RAIL_WIDTH,
     inspectorWidth: prefs.inspectorWidth ?? DEFAULT_INSPECTOR_WIDTH,
     inspectorCollapsed: prefs.inspectorCollapsed ?? false,
+    threadsSidebarCollapsed: prefs.threadsSidebarCollapsed ?? false,
     customTitlebar: prefs.customTitlebar ?? true,
     activeTab: "chat",
     inspectorTab: "telemetry",
@@ -112,6 +133,7 @@ function persistPrefs(next: LayoutState): void {
       railWidth: next.railWidth,
       inspectorWidth: next.inspectorWidth,
       inspectorCollapsed: next.inspectorCollapsed,
+      threadsSidebarCollapsed: next.threadsSidebarCollapsed,
       customTitlebar: next.customTitlebar
     };
     window.localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(payload));
@@ -180,6 +202,10 @@ export const layoutStore = {
   setInspectorCollapsed(collapsed: boolean): void {
     if (state.inspectorCollapsed === collapsed) return;
     updateState({ inspectorCollapsed: collapsed });
+  },
+
+  toggleThreadsSidebar(): void {
+    updateState({ threadsSidebarCollapsed: !state.threadsSidebarCollapsed });
   },
 
   setCustomTitlebar(enabled: boolean): void {

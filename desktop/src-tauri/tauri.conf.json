@@ -13,12 +13,28 @@
     "withGlobalTauri": false,
     "windows": [
       {
+        "label": "main",
         "title": "Tim Personal Assistant",
         "width": 1280,
         "height": 820,
         "minWidth": 960,
         "minHeight": 640,
         "decorations": false,
+        "backgroundColor": "#0B0C0E"
+      },
+      {
+        "label": "quick-summon",
+        "title": "Tim Quick-Summon",
+        "url": "index.html?window=quick-summon",
+        "width": 640,
+        "height": 220,
+        "minWidth": 480,
+        "minHeight": 140,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "skipTaskbar": true,
+        "visible": false,
+        "center": true,
         "backgroundColor": "#0B0C0E"
       }
     ],

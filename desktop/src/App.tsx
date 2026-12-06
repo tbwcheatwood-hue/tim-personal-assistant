@@ -1,15 +1,20 @@
 import React, { useEffect, useRef } from "react";
 import { bridgeApi } from "./api";
 import { ApprovalQueue } from "./components/ApprovalQueue";
+import { CalendarTasksView } from "./components/CalendarTasksView";
 import { ChatWorkspace } from "./components/ChatWorkspace";
 import { CommandPalette } from "./components/CommandPalette";
+import { HomelabView } from "./components/HomelabView";
 import { InspectorPane } from "./components/InspectorPane";
+import { MemoryView } from "./components/MemoryView";
 import { NavRail } from "./components/NavRail";
 import { ObservabilityView } from "./components/ObservabilityView";
 import { ResizeHandle } from "./components/ResizeHandle";
 import { SettingsView } from "./components/SettingsView";
 import { TelemetryHeader } from "./components/TelemetryHeader";
 import { TitleBar } from "./components/TitleBar";
+import { VaultView } from "./components/VaultView";
+import { alertStore } from "./stores/alertStore";
 import { approvalStore } from "./stores/approvalStore";
 import { chatStore } from "./stores/chatStore";
 import { kayockVoiceStore } from "./stores/kayockVoiceStore";
@@ -23,6 +28,16 @@ import {
 } from "./stores/layoutStore";
 import { settingsStore, useSettingsSelector } from "./stores/settingsStore";
 import { telemetryStore, useTelemetrySelector } from "./stores/telemetryStore";
+import { threadStore } from "./stores/threadStore";
+
+const ProactiveMonitorMount: React.FC = React.memo(() => {
+  useEffect(() => {
+    return alertStore.startPolling(60_000);
+  }, []);
+  return null;
+});
+
+ProactiveMonitorMount.displayName = "ProactiveMonitorMount";
 
 const ErrorBannerSlot: React.FC = React.memo(() => {
   const errorBanner = useTelemetrySelector((s) => s.errorBanner);
@@ -43,6 +58,7 @@ const SettingsContainer: React.FC = React.memo(() => {
   const allowlist = useSettingsSelector((s) => s.allowlist);
   const voiceDevices = useSettingsSelector((s) => s.voiceDevices);
   const shortcutStatus = useSettingsSelector((s) => s.shortcutStatus);
+  const hotkeyStatus = useSettingsSelector((s) => s.hotkeyStatus);
   const safety = useTelemetrySelector((s) => s.safety);
 
   return (
@@ -54,6 +70,7 @@ const SettingsContainer: React.FC = React.memo(() => {
       allowlist={allowlist}
       voiceDevices={voiceDevices}
       shortcutStatus={shortcutStatus}
+      hotkeyStatus={hotkeyStatus}
       onSaveSettings={(patch) => settingsStore.saveSettings(patch)}
       onSaveApiKey={(name, value) => settingsStore.saveApiKey(name, value)}
       onClearApiKey={(name) => settingsStore.clearApiKey(name)}
@@ -68,6 +85,9 @@ const SettingsContainer: React.FC = React.memo(() => {
       onSetLaunchOnStartup={async (enabled) => {
         await bridgeApi.setLaunchOnStartup(enabled);
       }}
+      onApplyGlobalHotkey={(hotkey) => settingsStore.applyGlobalHotkey(hotkey)}
+      onSetMinimizeToTray={(enabled) => bridgeApi.setMinimizeToTray(enabled)}
+      onRunAlertCheck={() => alertStore.checkNow(true)}
     />
   );
 });
@@ -98,6 +118,7 @@ export const App: React.FC = () => {
     void chatStore.refreshVoice();
     void settingsStore.refreshSettings();
     void kayockVoiceStore.refreshStatus();
+    void threadStore.refreshThreads();
     return telemetryStore.startPolling(5000);
   }, []);
 
@@ -105,6 +126,9 @@ export const App: React.FC = () => {
     let disposed = false;
     let unlistenChat: (() => void) | undefined;
     let unlistenLife: (() => void) | undefined;
+    let unlistenTray: (() => void) | undefined;
+    let unlistenExpand: (() => void) | undefined;
+    let unlistenSnap: (() => void) | undefined;
 
     void bridgeApi
       .onChatEvent((ev) => {
@@ -123,6 +147,7 @@ export const App: React.FC = () => {
           void telemetryStore.refreshStatus();
           void chatStore.refreshModels();
           void approvalStore.refreshQueue();
+          void threadStore.refreshThreads();
         }
       })
       .then((fn) => {
@@ -130,10 +155,47 @@ export const App: React.FC = () => {
         else unlistenLife = fn;
       });
 
+    void bridgeApi
+      .onTrayStateChanged?.(() => {
+        void telemetryStore.refreshStatus();
+        void chatStore.refreshVoice();
+      })
+      ?.then((fn) => {
+        if (disposed) fn();
+        else unlistenTray = fn;
+      });
+
+    void bridgeApi
+      .onQuickSummonExpand?.((payload) => {
+        layoutStore.setActiveTab("chat");
+        if (payload?.session_id) {
+          void threadStore.selectThread(payload.session_id);
+        } else if (payload?.draft_text) {
+          chatStore.injectDraftText(payload.draft_text);
+        }
+      })
+      ?.then((fn) => {
+        if (disposed) fn();
+        else unlistenExpand = fn;
+      });
+
+    void bridgeApi
+      .onSnapToChat?.(() => {
+        layoutStore.setActiveTab("chat");
+        void chatStore.captureScreenRegion();
+      })
+      ?.then((fn) => {
+        if (disposed) fn();
+        else unlistenSnap = fn;
+      });
+
     return () => {
       disposed = true;
       unlistenChat?.();
       unlistenLife?.();
+      unlistenTray?.();
+      unlistenExpand?.();
+      unlistenSnap?.();
     };
   }, []);
 
@@ -159,6 +221,17 @@ export const App: React.FC = () => {
         layoutStore.toggleInspector();
         return;
       }
+      if (mod && !e.shiftKey && e.key.toLowerCase() === "n") {
+        e.preventDefault();
+        layoutStore.setActiveTab("chat");
+        void threadStore.createNewThread();
+        return;
+      }
+      if (mod && e.shiftKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        layoutStore.toggleThreadsSidebar();
+        return;
+      }
       if (mod && !e.shiftKey && e.key === "1") {
         e.preventDefault();
         layoutStore.setActiveTab("chat");
@@ -174,6 +247,15 @@ export const App: React.FC = () => {
         e.preventDefault();
         layoutStore.setActiveTab("settings");
         void settingsStore.refreshSettings();
+      } else if (mod && !e.shiftKey && e.key === "5") {
+        e.preventDefault();
+        layoutStore.setActiveTab("calendar");
+      } else if (mod && !e.shiftKey && e.key === "6") {
+        e.preventDefault();
+        layoutStore.setActiveTab("homelab");
+      } else if (mod && !e.shiftKey && e.key === "7") {
+        e.preventDefault();
+        layoutStore.setActiveTab("memory");
       }
     };
     window.addEventListener("keydown", onGlobalKeyDown);
@@ -182,6 +264,7 @@ export const App: React.FC = () => {
 
   return (
     <div className="app-shell" data-testid="app-shell">
+      <ProactiveMonitorMount />
       {customTitlebar ? <TitleBar /> : null}
       <TelemetryHeader />
 
@@ -204,6 +287,10 @@ export const App: React.FC = () => {
         <main className="main-pane">
           <ErrorBannerSlot />
           {activeTab === "chat" ? <ChatWorkspace /> : null}
+          {activeTab === "calendar" ? <CalendarTasksView /> : null}
+          {activeTab === "homelab" ? <HomelabView /> : null}
+          {activeTab === "memory" ? <MemoryView /> : null}
+          {activeTab === "vault" ? <VaultView /> : null}
           {activeTab === "approvals" ? <ApprovalQueue /> : null}
           {activeTab === "observability" ? <ObservabilityView /> : null}
           {activeTab === "settings" ? <SettingsContainer /> : null}

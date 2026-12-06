@@ -1,9 +1,10 @@
 import { useSyncExternalStore } from "react";
 import { bridgeApi } from "../api";
-import type {
+import {
   AllowlistNodeEntry,
   AllowlistServiceEntry,
   HomelabAllowlistResponse,
+  HotkeyStatus,
   SecretStatus,
   SettingsResponse,
   ShortcutStatus,
@@ -21,6 +22,7 @@ export interface SettingsStoreState {
   allowlist: HomelabAllowlistResponse | null;
   voiceDevices: VoiceInputDevice[];
   shortcutStatus: ShortcutStatus | null;
+  hotkeyStatus: HotkeyStatus | null;
 }
 
 function createDefaultState(): SettingsStoreState {
@@ -30,7 +32,8 @@ function createDefaultState(): SettingsStoreState {
     temuKeyStatus: null,
     allowlist: null,
     voiceDevices: [],
-    shortcutStatus: null
+    shortcutStatus: null,
+    hotkeyStatus: null
   };
 }
 
@@ -76,6 +79,17 @@ export const settingsStore = {
       });
       if (devRes?.output_devices) {
         kayockVoiceStore.setOutputDevices(devRes.output_devices);
+      }
+      if (typeof cfgRes.settings.minimize_to_tray === "boolean") {
+        void bridgeApi.setMinimizeToTray?.(cfgRes.settings.minimize_to_tray).catch(() => {});
+      }
+      if (cfgRes.settings.quick_summon_hotkey) {
+        void bridgeApi
+          .updateGlobalHotkey?.(cfgRes.settings.quick_summon_hotkey)
+          .then((hk) => {
+            if (hk) updateState({ hotkeyStatus: hk });
+          })
+          .catch(() => {});
       }
       const provider = cfgRes.settings.default_provider;
       const snap = chatStore.getSnapshot();
@@ -143,6 +157,22 @@ export const settingsStore = {
     const st = await bridgeApi.checkShortcutStatus();
     updateState({ shortcutStatus: st });
     return st;
+  },
+
+  async refreshHotkeyStatus(): Promise<HotkeyStatus | null> {
+    try {
+      const hk = await bridgeApi.getGlobalHotkeyStatus();
+      updateState({ hotkeyStatus: hk });
+      return hk;
+    } catch {
+      return null;
+    }
+  },
+
+  async applyGlobalHotkey(hotkey: string): Promise<HotkeyStatus> {
+    const hk = await bridgeApi.updateGlobalHotkey(hotkey);
+    updateState({ hotkeyStatus: hk });
+    return hk;
   },
 
   reset(): void {

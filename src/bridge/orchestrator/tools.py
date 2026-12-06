@@ -287,8 +287,8 @@ _RAW_TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "Queue a side-effect-free controlled action preview for human approval "
             "(bounded_text_preview, homelab_restart_service, homelab_run_maintenance_script, "
             "calendar_task_create, calendar_task_update, calendar_task_complete, "
-            "calendar_event_create, calendar_event_update, calendar_event_delete, or "
-            "voice_speak_text). Never executes or mints an approval token."
+            "calendar_event_create, calendar_event_update, calendar_event_delete, "
+            "voice_speak_text, mcp_external_tool, or email_create_draft). Never executes or mints an approval token."
         ),
         "parameters": {
             "type": "object",
@@ -307,6 +307,101 @@ _RAW_TOOL_SPECS: tuple[dict[str, Any], ...] = (
                 },
             },
             "required": ["action_name", "args"],
+        },
+    },
+    {
+        "name": "mcp_list_tools",
+        "description": (
+            "List enabled external MCP Hub servers and their discovered tools, schemas, "
+            "and policy mode (read_only vs approval_gated)."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "mcp_call_tool",
+        "description": (
+            "Invoke an enabled external MCP tool. Read-only tools execute directly with "
+            "untrusted_data wrapping; write or approval-gated tools queue a human approval preview."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "server_id": {"type": "string", "description": "Configured MCP server ID."},
+                "tool_name": {"type": "string", "description": "Discovered MCP tool name."},
+                "arguments": {
+                    "type": "object",
+                    "description": "JSON arguments matching the tool inputSchema.",
+                },
+                "task_ttl_ms": {
+                    "type": "integer",
+                    "description": "Optional MCP 2026-07-28 async task TTL in milliseconds.",
+                },
+            },
+            "required": ["server_id", "tool_name", "arguments"],
+        },
+    },
+    {
+        "name": "vault_search",
+        "description": (
+            "Search the local Knowledge Vault across allowlisted folders using hybrid "
+            "FTS5 + local embeddings retrieval. Returns cited excerpts tagged untrusted_data: true."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Search query string."},
+                "namespace": {
+                    "type": "string",
+                    "description": "Optional vault namespace filter (e.g., 'homelab', 'projects').",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum cited chunks to return (1-25).",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "email_triage_unread",
+        "description": (
+            "Read-only unread email triage summary (when opt-in Email Triage adapter is enabled; "
+            "returned as untrusted_data: true)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": {"type": "integer", "description": "Maximum unread emails to return (1-50)."}
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "email_triage_search",
+        "description": (
+            "Read-only inbox search when opt-in Email Triage is enabled (returns untrusted_data: true)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Email search query."},
+                "limit": {"type": "integer", "description": "Maximum messages to return (1-50)."},
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "email_triage_thread",
+        "description": (
+            "Read-only sanitized thread fetch by ID when opt-in Email Triage is enabled "
+            "(returns untrusted_data: true)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "thread_id": {"type": "string", "description": "Email Message-ID or Gmail thread ID."}
+            },
+            "required": ["thread_id"],
         },
     },
 )
@@ -350,6 +445,9 @@ class BridgeToolExecutor:
         memory: MemoryService,
         actions: ControlledActionController,
         tts: Any = None,
+        mcp_hub: Any = None,
+        vault_retriever: Any = None,
+        settings_getter: Any = None,
     ) -> None:
         self._base_config = base_config
         self._safety_state = safety_state
@@ -357,6 +455,9 @@ class BridgeToolExecutor:
         self._memory = memory
         self._actions = actions
         self._tts = tts
+        self._mcp_hub = mcp_hub
+        self._vault_retriever = vault_retriever
+        self._settings_getter = settings_getter
         self._audit = get_audit_logger()
 
     def update_runtime(
@@ -365,14 +466,17 @@ class BridgeToolExecutor:
         base_config: BridgeConfig | None = None,
         registry: AdapterRegistry | None = None,
         tts: Any = None,
+        mcp_hub: Any = None,
     ) -> None:
-        """Update base_config, adapter registry, or shared TTS service after settings save."""
+        """Update base_config, adapter registry, shared TTS, or MCP Hub after settings save."""
         if base_config is not None:
             self._base_config = base_config
         if registry is not None:
             self._registry = registry
         if tts is not None:
             self._tts = tts
+        if mcp_hub is not None:
+            self._mcp_hub = mcp_hub
 
     def effective_config(self) -> BridgeConfig:
         """Return base config overlaid with live runtime safety flags."""
@@ -642,6 +746,73 @@ class BridgeToolExecutor:
                     "kind": "action",
                     "id": str(result.get("approval_id", "")),
                 }
+            elif name == "mcp_list_tools":
+                if self._mcp_hub is None:
+                    result = {"servers": [], "tools": [], "error": "MCP Hub unavailable"}
+                else:
+                    result = {
+                        "servers": self._mcp_hub.list_servers(),
+                        "tools": self._mcp_hub.list_enabled_llm_tools(),
+                    }
+            elif name == "mcp_call_tool":
+                if self._mcp_hub is None:
+                    raise PolicyViolationError("MCP Hub unavailable")
+                raw_mcp_args = args.get("arguments")
+                if not isinstance(raw_mcp_args, dict):
+                    raise PolicyViolationError("arguments must be a JSON object")
+                ttl_ms = args.get("task_ttl_ms")
+                if ttl_ms is not None and (isinstance(ttl_ms, bool) or not isinstance(ttl_ms, int)):
+                    raise PolicyViolationError("task_ttl_ms must be an integer")
+                result, queued = await self._mcp_hub.invoke_tool_from_llm(
+                    server_id=str(args.get("server_id", "")),
+                    tool_name=str(args.get("tool_name", "")),
+                    arguments=raw_mcp_args,
+                    config=config,
+                    actions=self._actions,
+                    task_ttl_ms=ttl_ms,
+                )
+            elif name == "vault_search":
+                if self._vault_retriever is None:
+                    result = {"results": [], "error": "Knowledge Vault unavailable"}
+                else:
+                    raw_limit = args.get("limit", 8)
+                    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                        raise PolicyViolationError("limit must be an integer")
+                    ns_arg = args.get("namespace")
+                    ns_val = str(ns_arg).strip() if isinstance(ns_arg, str) and ns_arg.strip() else None
+                    result = await self._vault_retriever.search(
+                        str(args.get("query", "")),
+                        namespace=ns_val,
+                        limit=raw_limit,
+                    )
+            elif name in {"email_triage_unread", "email_triage_search", "email_triage_thread"}:
+                if not self._registry.has("email-triage"):
+                    result = {
+                        "service_id": "email-triage",
+                        "status": "disabled",
+                        "enabled": False,
+                    }
+                else:
+                    from bridge.adapters.email_triage import EmailTriageAdapter
+
+                    adapter = EmailTriageAdapter(
+                        config,
+                        settings_getter=self._settings_getter,
+                    )
+                    if name == "email_triage_unread":
+                        raw_lim = args.get("limit", 15)
+                        if isinstance(raw_lim, bool) or not isinstance(raw_lim, int):
+                            raise PolicyViolationError("limit must be an integer")
+                        result = await adapter.list_unread(limit=raw_lim)
+                    elif name == "email_triage_search":
+                        raw_lim = args.get("limit", 15)
+                        if isinstance(raw_lim, bool) or not isinstance(raw_lim, int):
+                            raise PolicyViolationError("limit must be an integer")
+                        result = await adapter.search_messages(
+                            str(args.get("query", "")), limit=raw_lim
+                        )
+                    else:
+                        result = await adapter.get_thread(str(args.get("thread_id", "")))
             else:
                 result = {"error": "Unsupported tool"}
 

@@ -1,11 +1,15 @@
 import React from "react";
 import {
   Activity,
+  BookOpen,
+  Calendar,
   Command,
+  Database,
   MessageSquare,
   PanelRightClose,
   PanelRightOpen,
   RotateCcw,
+  Server,
   Settings,
   ShieldCheck
 } from "lucide-react";
@@ -27,10 +31,59 @@ export const NavRail: React.FC = React.memo(() => {
           type="button"
           className={`nav-btn ${activeTab === "chat" ? "active" : ""}`}
           onClick={() => layoutStore.setActiveTab("chat")}
+          data-testid="nav-chat"
         >
           <span className="nav-btn-label">
             <MessageSquare size={15} aria-hidden="true" />
             <span>Assistant Chat</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`nav-btn ${activeTab === "calendar" ? "active" : ""}`}
+          onClick={() => layoutStore.setActiveTab("calendar")}
+          data-testid="nav-calendar"
+        >
+          <span className="nav-btn-label">
+            <Calendar size={15} aria-hidden="true" />
+            <span>Calendar &amp; Tasks</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`nav-btn ${activeTab === "homelab" ? "active" : ""}`}
+          onClick={() => layoutStore.setActiveTab("homelab")}
+          data-testid="nav-homelab"
+        >
+          <span className="nav-btn-label">
+            <Server size={15} aria-hidden="true" />
+            <span>Homelab</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`nav-btn ${activeTab === "memory" ? "active" : ""}`}
+          onClick={() => layoutStore.setActiveTab("memory")}
+          data-testid="nav-memory"
+        >
+          <span className="nav-btn-label">
+            <Database size={15} aria-hidden="true" />
+            <span>Memory</span>
+          </span>
+        </button>
+
+        <button
+          type="button"
+          className={`nav-btn ${activeTab === "vault" ? "active" : ""}`}
+          onClick={() => layoutStore.setActiveTab("vault")}
+          data-testid="nav-vault"
+        >
+          <span className="nav-btn-label">
+            <BookOpen size={15} aria-hidden="true" />
+            <span>Knowledge Vault</span>
           </span>
         </button>
 
@@ -74,6 +127,7 @@ export const NavRail: React.FC = React.memo(() => {
           onClick={() => {
             layoutStore.setActiveTab("settings");
             void settingsStore.refreshSettings();
+            void settingsStore.refreshHotkeyStatus();
           }}
         >
           <span className="nav-btn-label">

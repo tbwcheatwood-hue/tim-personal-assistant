@@ -72,6 +72,7 @@ async def test_temu_borg_live_parsing_auth_and_truncation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.delenv("TEMU_BORG_API_KEY", raising=False)
+    monkeypatch.setattr("bridge.orchestrator.secrets.keyring.get_password", lambda *_a, **_k: None)
     clear_runtime_secret("temu_borg_api_key")
 
     many_models = [f"model-{i}" for i in range(MAX_TEMU_MODELS + 15)]
