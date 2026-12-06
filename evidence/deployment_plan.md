@@ -1,75 +1,38 @@
-# Stage 12 Production Deployment Plan (Qualification PASS — Awaiting Tim Sign-Off)
+# Stage 12 Production Deployment Plan (`tim-mcp-bridge` / `tim-personal-assistant 0.2.0`)
 
-**Status:** **Qualification `PASS`** (`evidence/qualification_report.md`) — awaiting Tim's explicit Stage 12 deployment approval. Do NOT modify host services or global configs until approved.
+**Status:** **Approved & Executed** (`CONDITIONAL PASS` on Linux `0.2.0` bridge & `.deb` bundle per `evidence/qualification_report.md`; see `evidence/deployment_report.md` for live verification results).
 
-## 1. Qualified Release Artifact
-- **Package / Version:** `tim-mcp-bridge` `0.1.0`
-- **Qualified Candidate Commit:** `161ebcc5027b348bc093f694b7fc55c56884fb78`
-- **Archive Path:** `/home/livingroom/JAWBS/tim-mcp-bridge/dist/tim-mcp-bridge-0.1.0.tar.gz`
-- **Archive SHA-256:** `fb2115bfcd89129f7d026e7b16f7f1b3696f95a6cf32e3c9b424df2d43064fb5`
+## 1. Qualified Release Artifacts
+- **Repository:** `https://github.com/tbwcheatwood-hue/tim-personal-assistant` (branch `main`, tag `v0.2.0`)
+- **Local Workspace:** `/home/livingroom/JAWBS/tim-personal-assistant`
+- **Python Release Archive:** `/home/livingroom/JAWBS/tim-personal-assistant/dist/tim-mcp-bridge-0.2.0.tar.gz` (`62` tracked files)
+- **Archive SHA-256:** `b59ce17977c1232bc37e28493607f1910ee14f89495b44274df5cf051872671c`
+- **Linux Desktop Package (`.deb`):** `/home/livingroom/JAWBS/tim-personal-assistant/dist/Tim Personal Assistant_0.2.0_amd64.deb` (`4856868` bytes)
+- **Linux `.deb` SHA-256:** `09722997ada104ea33cf2d78d517e751afd496dc9888e3064d9eca95c313f624`
 - **Target Host & OS:** `livingroom-MS-7E51` (`Ubuntu 26.04.1 LTS x86_64`)
 
-## 2. Least-Privilege & Configuration Preservation Plan
-- **Service Account:** Unprivileged user `livingroom` (no `sudo` / `root` required, no systemd unit installed unless separately approved, loopback `127.0.0.1` only).
-- **Install Layout (Atomic Versioned Releases):**
-  - Persistent runtime state: `$HOME/apps/tim-mcp-bridge/data/` (`memory.db`, `audit.jsonl`)
-  - Versioned release root: `$HOME/apps/tim-mcp-bridge/releases/0.1.0/` (`.venv` built in-place at its final path — never `mv`'d after `uv sync`)
-  - Active release symlink: `$HOME/apps/tim-mcp-bridge/current -> $HOME/apps/tim-mcp-bridge/releases/0.1.0`
+## 2. Least-Privilege & Atomic Release Layout
+- **Service Account:** Unprivileged user `livingroom` (loopback `127.0.0.1` only; zero `sudo` usage for bridge deployment).
+- **Persistent Runtime Data (`0700`):** `$HOME/apps/tim-mcp-bridge/data/` (`memory.db`, `audit.jsonl`, `calendar_tasks.db`).
+- **Versioned Release Root:** `$HOME/apps/tim-mcp-bridge/releases/0.2.0/` (`.venv` synced offline in-place with `/usr/bin/python3` (`3.14.4`) `--no-dev --extra voice`).
+- **Active Release Symlink:** `$HOME/apps/tim-mcp-bridge/current -> $HOME/apps/tim-mcp-bridge/releases/0.2.0` (`0.1.0` preserved at `releases/0.1.0` for instant rollback).
 - **Config Preservation:**
-  - Preserve existing LM Studio desktop config, models, and `~/.lmstudio/mcp.json` (`WIRE_LM_STUDIO_AS_MCP_CLIENT=NO`).
-  - Preserve global `~/.gemini/` settings; update project-scoped `.gemini/settings.json` only for the target deployed workspace with `"trust": false`, explicit `"includeTools"`, `"command": "$HOME/apps/tim-mcp-bridge/current/.venv/bin/python"`, `"cwd": "$HOME/apps/tim-mcp-bridge/current"`, and `"env": {"BRIDGE_MEMORY_DB": "$HOME/apps/tim-mcp-bridge/data/memory.db"}`.
+  - `~/.lmstudio/mcp.json` preserved untouched (`{"mcpServers": {}}`).
+  - Deployed `.gemini/settings.json` configured at `/home/livingroom/apps/tim-mcp-bridge/releases/0.2.0/.gemini/settings.json` with `"trust": false`, `includeTools` limited to the 14 safe/read-only/proposal MCP tools, and `env` pointing to `$HOME/apps/tim-mcp-bridge/data/`.
 
-## 3. Pre-Install Checksum & Backup Commands
+## 3. Desktop `.deb` Installation (Operator Interactive Command)
+System package installation requires `sudo` and is left to Tim's interactive terminal:
 ```bash
-cd /home/livingroom/JAWBS/tim-mcp-bridge
-sha256sum -c dist/SHA256SUMS
-
-# Back up previous current release symlink target & persistent SQLite DB if present
-TS=$(date -u +%Y%m%dT%H%M%SZ)
-mkdir -p "$HOME/backups/tim-mcp-bridge-$TS"
-if [ -L "$HOME/apps/tim-mcp-bridge/current" ]; then
-  readlink -f "$HOME/apps/tim-mcp-bridge/current" > "$HOME/backups/tim-mcp-bridge-$TS/prev_release_path.txt"
-fi
-if [ -f "$HOME/apps/tim-mcp-bridge/data/memory.db" ]; then
-  "$HOME/apps/tim-mcp-bridge/current/.venv/bin/python" -m bridge.memory_admin \
-    --db "$HOME/apps/tim-mcp-bridge/data/memory.db" \
-    backup "$HOME/backups/tim-mcp-bridge-$TS/memory.db.bak"
-fi
+sudo dpkg -i "/home/livingroom/JAWBS/tim-personal-assistant/dist/Tim Personal Assistant_0.2.0_amd64.deb"
+BRIDGE_REPO_ROOT=/home/livingroom/apps/tim-mcp-bridge/current tim-personal-assistant
 ```
 
-## 4. Post-Approval Install Commands
+## 4. Rollback Procedure
 ```bash
-APP_ROOT="$HOME/apps/tim-mcp-bridge"
-REL_DIR="$APP_ROOT/releases/0.1.0"
-mkdir -p "$APP_ROOT/data" "$APP_ROOT/releases"
-
-# Extract directly into final versioned directory BEFORE creating .venv
-tar -xzf /home/livingroom/JAWBS/tim-mcp-bridge/dist/tim-mcp-bridge-0.1.0.tar.gz \
-  -C "$APP_ROOT/releases"
-mv "$APP_ROOT/releases/tim-mcp-bridge-0.1.0" "$REL_DIR"
-
-# Build isolated production .venv in-place at its final path (no dev deps)
-cd "$REL_DIR"
-uv sync --frozen --offline --no-dev --python /usr/bin/python3
-
-# Atomically switch current release symlink
-ln -sfn "$REL_DIR" "$APP_ROOT/current"
-```
-
-## 5. Mandatory Post-Install Health Checks (Auto-Rollback on Any Failure)
-1. Verify `gemini mcp list` discovers `tim-lab` (`trust: false`) in the deployed project workspace and executes `bridge_capabilities` + `service_status("lm-studio")`.
-2. Verify live `bridge_capabilities`, `service_status("lm-studio")`, and `lm_studio_models` via MCP `stdio` against `curl -sS http://127.0.0.1:1234/v1/models`.
-3. Verify memory persistence across restart (`BRIDGE_MEMORY_DB="$HOME/apps/tim-mcp-bridge/data/memory.db"`) and dashboard `GET http://127.0.0.1:8765/api/status` version `0.1.0`.
-
-## 6. Rollback Commands (Execute Immediately if Any Mandatory Check Fails)
-```bash
-if [ -f "$HOME/backups/tim-mcp-bridge-$TS/prev_release_path.txt" ]; then
-  PREV_REL=$(cat "$HOME/backups/tim-mcp-bridge-$TS/prev_release_path.txt")
-  ln -sfn "$PREV_REL" "$HOME/apps/tim-mcp-bridge/current"
-fi
-if [ -f "$HOME/backups/tim-mcp-bridge-$TS/memory.db.bak" ]; then
-  "$HOME/apps/tim-mcp-bridge/current/.venv/bin/python" -m bridge.memory_admin \
-    --db "$HOME/apps/tim-mcp-bridge/data/memory.db" \
-    restore "$HOME/backups/tim-mcp-bridge-$TS/memory.db.bak"
-fi
+BACKUP_DIR="/home/livingroom/backups/tim-mcp-bridge-20261206T030804Z"
+PREV_REL=$(cat "$BACKUP_DIR/prev_release_path.txt")
+ln -sfn "$PREV_REL" "$HOME/apps/tim-mcp-bridge/current"
+"$HOME/apps/tim-mcp-bridge/current/.venv/bin/python" -m bridge.memory_admin \
+  --db "$HOME/apps/tim-mcp-bridge/data/memory.db" \
+  restore "$BACKUP_DIR/memory.db.bak"
 ```
