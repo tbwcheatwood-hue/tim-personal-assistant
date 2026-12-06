@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 import httpx
 
 DEFAULT_LM_STUDIO_URL = "http://127.0.0.1:1234"
+DEFAULT_TEMU_BORG_URL = "http://127.0.0.1:8080"
 DEFAULT_TIMEOUT_SECONDS = 3.0
 DEFAULT_MAX_BYTES = 512 * 1024  # 512 KiB
 MAX_ALLOWED_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -78,10 +79,12 @@ def validate_loopback_url(url: str, *, allow_path: bool = False) -> str:
     return url.strip().rstrip("/")
 
 
-def validate_homelab_health_url(url: str) -> str:
-    """Validate an allowlisted homelab health URL (loopback, RFC1918, CGNAT, or .ts.net/.local)."""
+def _validate_private_url(
+    url: str, *, allow_path: bool, label: str
+) -> str:
+    """Validate a loopback, RFC1918, Tailscale CGNAT, or .ts.net/.local HTTP(S) URL."""
     if not isinstance(url, str) or not url.strip():
-        raise PolicyViolationError("Homelab health URL must be a non-empty string")
+        raise PolicyViolationError(f"{label} must be a non-empty string")
     parsed = urlsplit(url.strip())
     if parsed.scheme not in {"http", "https"}:
         raise PolicyViolationError(f"Unsupported URL scheme: {parsed.scheme!r}")
@@ -89,12 +92,14 @@ def validate_homelab_health_url(url: str) -> str:
         raise PolicyViolationError("URLs must not embed credentials")
     if ".." in parsed.path.split("/"):
         raise PolicyViolationError("Endpoint URL path must not contain '..' segments")
+    if not allow_path and parsed.path not in {"", "/"}:
+        raise PolicyViolationError("Base endpoint URL must not include a path prefix")
     if parsed.query or parsed.fragment:
-        raise PolicyViolationError("Homelab health URL must not include query or fragment")
+        raise PolicyViolationError(f"{label} must not include query or fragment")
 
     host = (parsed.hostname or "").lower().rstrip(".")
     if not host:
-        raise PolicyViolationError("Homelab health URL must specify a host")
+        raise PolicyViolationError(f"{label} must specify a host")
     if host in LOOPBACK_HOSTS:
         return url.strip().rstrip("/")
 
@@ -114,6 +119,16 @@ def validate_homelab_health_url(url: str) -> str:
     if ip_obj.is_loopback or ip_obj.is_private or ip_obj in TAILSCALE_CGNAT_NET:
         return url.strip().rstrip("/")
     raise PolicyViolationError(f"Public IP target {host!r} is prohibited by homelab policy")
+
+
+def validate_homelab_health_url(url: str) -> str:
+    """Validate an allowlisted homelab health URL (loopback, RFC1918, CGNAT, or .ts.net/.local)."""
+    return _validate_private_url(url, allow_path=True, label="Homelab health URL")
+
+
+def validate_temu_borg_url(url: str) -> str:
+    """Validate a Temu Borg base URL (loopback, RFC1918, CGNAT, or .ts.net/.local, no path)."""
+    return _validate_private_url(url, allow_path=False, label="Temu Borg URL")
 
 
 def validate_calendar_sync_url(url: str) -> str:
@@ -199,6 +214,13 @@ ALLOWLISTED_SERVICES: dict[str, ServiceSpec] = {
         health_path="",
         models_path="",
     ),
+    "temu-borg": ServiceSpec(
+        service_id="temu-borg",
+        owner="local-swarm",
+        permission_scope="read-only:health,identity,models,orchestrator",
+        health_path="/health",
+        models_path="/v1/models",
+    ),
 }
 
 
@@ -211,6 +233,7 @@ class BridgeConfig:
     actions_enabled: bool = False
     kill_switch: bool = False
     lm_studio_base_url: str = DEFAULT_LM_STUDIO_URL
+    temu_borg_base_url: str = DEFAULT_TEMU_BORG_URL
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS
     max_bytes: int = DEFAULT_MAX_BYTES
     memory_db_path: Path = Path("data/memory.db")
@@ -224,6 +247,11 @@ class BridgeConfig:
     whisper_device: str = "auto"
     piper_model_path: Path | None = None
     voice_max_seconds: int = 30
+    approval_ttl_seconds: int = 120
+    audit_retention_days: int = 30
+    require_tts_preview: bool = True
+    voice_input_device: str | None = None
+    tts_engine: str = "auto"
 
     def __post_init__(self) -> None:
         if self.mode not in {"live", "simulated"}:
@@ -232,6 +260,11 @@ class BridgeConfig:
             self,
             "lm_studio_base_url",
             validate_loopback_url(self.lm_studio_base_url, allow_path=False),
+        )
+        object.__setattr__(
+            self,
+            "temu_borg_base_url",
+            validate_temu_borg_url(self.temu_borg_base_url),
         )
         if not (0.1 <= self.timeout_seconds <= 30.0):
             raise PolicyViolationError("timeout_seconds must be between 0.1 and 30.0")
@@ -260,6 +293,14 @@ class BridgeConfig:
         object.__setattr__(self, "whisper_device", w_dev)
         if not (3 <= int(self.voice_max_seconds) <= 30):
             raise PolicyViolationError("voice_max_seconds must be between 3 and 30")
+        if not (30 <= int(self.approval_ttl_seconds) <= 600):
+            raise PolicyViolationError("approval_ttl_seconds must be between 30 and 600")
+        if not (1 <= int(self.audit_retention_days) <= 365):
+            raise PolicyViolationError("audit_retention_days must be between 1 and 365")
+        tts_eng = (self.tts_engine or "auto").strip().lower()
+        if tts_eng not in {"auto", "piper", "spd-say"}:
+            raise PolicyViolationError(f"Invalid tts_engine: {self.tts_engine!r}")
+        object.__setattr__(self, "tts_engine", tts_eng)
 
     def resolved_calendar_db_path(self) -> Path:
         """Return explicit calendar_db_path or sibling calendar_tasks.db next to memory.db."""
@@ -290,6 +331,7 @@ class BridgeConfig:
         actions_enabled = _parse_bool_env("BRIDGE_ACTIONS_ENABLED", False)
         kill_switch = _parse_bool_env("BRIDGE_KILL_SWITCH", False)
         lm_url = os.environ.get("LM_STUDIO_ENDPOINT", DEFAULT_LM_STUDIO_URL)
+        temu_url = os.environ.get("TEMU_BORG_ENDPOINT", DEFAULT_TEMU_BORG_URL)
         timeout = float(os.environ.get("BRIDGE_TIMEOUT_SECONDS", DEFAULT_TIMEOUT_SECONDS))
         max_bytes = int(os.environ.get("BRIDGE_MAX_BYTES", DEFAULT_MAX_BYTES))
         db_raw = os.environ.get("BRIDGE_MEMORY_DB")
@@ -322,6 +364,7 @@ class BridgeConfig:
             actions_enabled=actions_enabled,
             kill_switch=kill_switch,
             lm_studio_base_url=lm_url,
+            temu_borg_base_url=temu_url,
             timeout_seconds=timeout,
             max_bytes=max_bytes,
             memory_db_path=db_path,
@@ -426,16 +469,22 @@ async def _bounded_http_get_json_validated(
     *,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int = DEFAULT_MAX_BYTES,
+    headers: dict[str, str] | None = None,
+    client_factory: Any = None,
 ) -> BoundedHttpResult:
     """Perform a pre-validated HTTP GET expecting a bounded JSON object."""
     started = time.monotonic()
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(timeout_seconds),
-            follow_redirects=False,
-            trust_env=False,
+        async with (
+            client_factory()
+            if client_factory is not None
+            else httpx.AsyncClient(
+                timeout=httpx.Timeout(timeout_seconds),
+                follow_redirects=False,
+                trust_env=False,
+            )
         ) as client:
-            async with client.stream("GET", url) as resp:
+            async with client.stream("GET", url, headers=headers) as resp:
                 latency_ms = round((time.monotonic() - started) * 1000.0, 2)
                 if 300 <= resp.status_code < 400:
                     return BoundedHttpResult(
@@ -541,9 +590,15 @@ async def bounded_private_http_get_json(
     *,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
     max_bytes: int = 64 * 1024,
+    headers: dict[str, str] | None = None,
+    client_factory: Any = None,
 ) -> BoundedHttpResult:
     """Perform a homelab private/loopback/Tailscale HTTP GET expecting a bounded JSON object."""
     validated = validate_homelab_health_url(url)
     return await _bounded_http_get_json_validated(
-        validated, timeout_seconds=timeout_seconds, max_bytes=max_bytes
+        validated,
+        timeout_seconds=timeout_seconds,
+        max_bytes=max_bytes,
+        headers=headers,
+        client_factory=client_factory,
     )

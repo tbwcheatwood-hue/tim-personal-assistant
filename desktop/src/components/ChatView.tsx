@@ -27,6 +27,7 @@ interface ChatViewProps {
   onStopPlayback: () => void;
   onToggleMute: () => void;
   onToggleTtsConsent: () => void;
+  sttHotkey?: string;
 }
 
 export const ChatView: React.FC<ChatViewProps> = ({
@@ -48,7 +49,8 @@ export const ChatView: React.FC<ChatViewProps> = ({
   onDismissPreview,
   onStopPlayback,
   onToggleMute,
-  onToggleTtsConsent
+  onToggleTtsConsent,
+  sttHotkey = "Ctrl+Shift+M"
 }) => {
   const [draft, setDraft] = useState("");
   const [autoSubmitVoice, setAutoSubmitVoice] = useState(false);
@@ -147,7 +149,7 @@ export const ChatView: React.FC<ChatViewProps> = ({
             className={recording ? "btn btn-kill-active" : "btn"}
             onClick={() => void handleMicClick()}
             disabled={streaming}
-            title="Push-to-talk / Toggle Mic (Ctrl+Shift+M)"
+            title={`Push-to-talk / Toggle Mic (${sttHotkey})`}
             data-testid="voice-mic-btn"
           >
             {recording ? "Stop & Transcribe" : "Mic (STT)"}

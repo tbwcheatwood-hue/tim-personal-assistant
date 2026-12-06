@@ -4,21 +4,30 @@ import { ApprovalQueue } from "./components/ApprovalQueue";
 import { ChatView } from "./components/ChatView";
 import { ObservabilityView } from "./components/ObservabilityView";
 import { SafetyBar } from "./components/SafetyBar";
+import { SettingsView } from "./components/SettingsView";
 import type {
   ActionApproval,
+  AllowlistNodeEntry,
+  AllowlistServiceEntry,
   BridgeLifecycleEvent,
   BridgeStatus,
   ChatMessage,
   ChatStreamEvent,
+  HomelabAllowlistResponse,
   MemoryProposal,
   ModelsResponse,
   ProviderId,
   SafetyState,
+  SecretStatus,
+  SettingsResponse,
+  ShortcutStatus,
+  UserSettings,
+  VoiceInputDevice,
   VoiceStatus,
   VoiceTTSPreview
 } from "./types";
 
-type ActiveTab = "chat" | "approvals" | "observability";
+type ActiveTab = "chat" | "approvals" | "observability" | "settings";
 
 export const App: React.FC = () => {
   const [tab, setTab] = useState<ActiveTab>("chat");
@@ -46,6 +55,12 @@ export const App: React.FC = () => {
   const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
   const [recording, setRecording] = useState(false);
   const [ttsPreview, setTtsPreview] = useState<VoiceTTSPreview | null>(null);
+  const [settingsData, setSettingsData] = useState<SettingsResponse | null>(null);
+  const [geminiKeyStatus, setGeminiKeyStatus] = useState<SecretStatus | null>(null);
+  const [temuKeyStatus, setTemuKeyStatus] = useState<SecretStatus | null>(null);
+  const [allowlist, setAllowlist] = useState<HomelabAllowlistResponse | null>(null);
+  const [voiceDevices, setVoiceDevices] = useState<VoiceInputDevice[]>([]);
+  const [shortcutStatus, setShortcutStatus] = useState<ShortcutStatus | null>(null);
 
   const pollInFlight = useRef(false);
   const activeReqRef = useRef<string | null>(null);
@@ -104,16 +119,38 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshSettings = useCallback(async () => {
+    try {
+      const [cfgRes, gKey, tKey, allowRes, devRes] = await Promise.all([
+        bridgeApi.getSettings(),
+        bridgeApi.getApiKeyStatus("gemini_api_key").catch(() => null),
+        bridgeApi.getApiKeyStatus("temu_borg_api_key").catch(() => null),
+        bridgeApi.getHomelabAllowlist().catch(() => null),
+        bridgeApi.getVoiceDevices().catch(() => null)
+      ]);
+      setSettingsData(cfgRes);
+      setGeminiKeyStatus(gKey ?? cfgRes.secrets.gemini);
+      setTemuKeyStatus(tKey ?? cfgRes.secrets.temu_borg);
+      if (allowRes) setAllowlist(allowRes);
+      if (devRes) setVoiceDevices(devRes.devices);
+      setProvider(cfgRes.settings.default_provider);
+      setModel(cfgRes.settings.default_gemini_model);
+    } catch {
+      // Optional initial settings check.
+    }
+  }, []);
+
   useEffect(() => {
     void refreshStatus();
     void refreshModels();
     void refreshQueue();
     void refreshVoice();
+    void refreshSettings();
     const id = window.setInterval(() => {
       void refreshStatus();
     }, 5000);
     return () => window.clearInterval(id);
-  }, [refreshModels, refreshQueue, refreshStatus, refreshVoice]);
+  }, [refreshModels, refreshQueue, refreshSettings, refreshStatus, refreshVoice]);
 
   useEffect(() => {
     let disposed = false;
@@ -450,10 +487,17 @@ export const App: React.FC = () => {
   const pendingActionCount = actions.filter((a) => a.status === "pending" && !a.is_expired).length;
   const pendingTotal = proposals.length + pendingActionCount;
 
+  const activeTheme = settingsData?.settings.theme ?? "dark-high-contrast";
+  const activeFontScale = settingsData?.settings.font_scale ?? "normal";
+
   return (
-    <div className="app-shell">
+    <div
+      className="app-shell"
+      data-theme={activeTheme}
+      data-font-scale={activeFontScale}
+    >
       <SafetyBar
-        version={status?.version ?? "0.1.0"}
+        version={status?.version ?? "0.2.0"}
         lifecycle={lifecycle}
         safety={safety}
         busy={safetyBusy}
@@ -495,6 +539,16 @@ export const App: React.FC = () => {
           >
             <span>Observability</span>
           </button>
+          <button
+            type="button"
+            className={`nav-btn ${tab === "settings" ? "active" : ""}`}
+            onClick={() => {
+              setTab("settings");
+              void refreshSettings();
+            }}
+          >
+            <span>Settings</span>
+          </button>
         </nav>
 
         <main className="main-pane">
@@ -527,6 +581,7 @@ export const App: React.FC = () => {
               onStopPlayback={() => void handleStopPlayback()}
               onToggleMute={() => void handleToggleMute()}
               onToggleTtsConsent={() => void handleToggleTtsConsent()}
+              sttHotkey={settingsData?.settings.stt_hotkey}
             />
           ) : null}
 
@@ -545,6 +600,63 @@ export const App: React.FC = () => {
 
           {tab === "observability" ? (
             <ObservabilityView status={status} onRefresh={() => void refreshStatus()} />
+          ) : null}
+
+          {tab === "settings" ? (
+            <SettingsView
+              settingsData={settingsData}
+              safety={safety}
+              geminiKeyStatus={geminiKeyStatus}
+              temuKeyStatus={temuKeyStatus}
+              allowlist={allowlist}
+              voiceDevices={voiceDevices}
+              shortcutStatus={shortcutStatus}
+              onSaveSettings={async (patch: Partial<UserSettings>) => {
+                const updated = await bridgeApi.updateSettings(patch);
+                setSettingsData(updated);
+                await Promise.all([refreshStatus(), refreshModels()]);
+              }}
+              onSaveApiKey={async (name, value) => {
+                const sec = await bridgeApi.setApiKey(name, value);
+                if (name === "gemini_api_key") setGeminiKeyStatus(sec);
+                else setTemuKeyStatus(sec);
+                await Promise.all([refreshModels(), refreshSettings()]);
+              }}
+              onClearApiKey={async (name) => {
+                const sec = await bridgeApi.clearApiKey(name);
+                if (name === "gemini_api_key") setGeminiKeyStatus(sec);
+                else setTemuKeyStatus(sec);
+                await Promise.all([refreshModels(), refreshSettings()]);
+              }}
+              onTestGeminiKey={(transientKey) => bridgeApi.testGeminiConnection(transientKey)}
+              onSaveAllowlist={async (payload: {
+                services: Record<string, AllowlistServiceEntry>;
+                nodes: Record<string, AllowlistNodeEntry>;
+              }) => {
+                const res = await bridgeApi.saveHomelabAllowlist(payload);
+                setAllowlist(res);
+              }}
+              onRefreshVoiceDevices={async () => {
+                const res = await bridgeApi.getVoiceDevices();
+                setVoiceDevices(res.devices);
+              }}
+              onToggleSafety={async (patch) => {
+                const updated = await bridgeApi.updateSafetyState(patch);
+                setSafety(updated);
+                await refreshStatus();
+              }}
+              onCheckShortcut={async () => {
+                const st = await bridgeApi.checkShortcutStatus();
+                setShortcutStatus(st);
+                return st;
+              }}
+              onCreateShortcut={(includeDesktop, overwrite) =>
+                bridgeApi.createDesktopShortcut({ includeDesktop, overwrite })
+              }
+              onSetLaunchOnStartup={async (enabled) => {
+                await bridgeApi.setLaunchOnStartup(enabled);
+              }}
+            />
           ) : null}
         </main>
       </div>

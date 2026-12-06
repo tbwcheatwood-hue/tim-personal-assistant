@@ -8,7 +8,9 @@ import hmac
 import json
 import os
 import sys
+import time
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,11 +23,18 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Route
 
 from bridge.actions import ActionDeniedError, ControlledActionController
+from bridge.adapters.homelab import load_homelab_allowlist
 from bridge.adapters.registry import AdapterRegistry, create_default_registry
-from bridge.audit import get_audit_logger, redact_text
+from bridge.audit import get_audit_logger, redact_text, redact_value
 from bridge.dashboard import collect_dashboard_status, is_valid_loopback_host_header
 from bridge.memory import MemoryService
 from bridge.orchestrator.router import OrchestratorRouter
+from bridge.orchestrator.secrets import (
+    gemini_key_status,
+    get_gemini_api_key,
+    set_runtime_secret,
+    temu_borg_key_status,
+)
 from bridge.policy import (
     LOOPBACK_HOSTS,
     BridgeConfig,
@@ -33,7 +42,15 @@ from bridge.policy import (
     RuntimeSafetyState,
     utc_now_iso,
 )
+from bridge.settings_store import (
+    AVAILABLE_ADAPTERS,
+    SettingsStore,
+    UserSettings,
+    default_settings_path,
+    save_allowlist_services_and_nodes,
+)
 from bridge.version import get_version
+from bridge.voice.audio import list_input_devices
 from bridge.voice.stt import STTService
 from bridge.voice.tts import TTSService
 
@@ -58,35 +75,80 @@ class DesktopBridgeContext:
         bearer_token: str,
         registry: AdapterRegistry | None = None,
         router: OrchestratorRouter | None = None,
+        settings_store: SettingsStore | None = None,
     ) -> None:
         if len(bearer_token) < MIN_BEARER_TOKEN_LEN:
             raise PolicyViolationError(
                 f"Desktop API bearer token must be at least {MIN_BEARER_TOKEN_LEN} characters"
             )
-        self.base_config = base_config
         self.bearer_token = bearer_token
-        self.safety_state = RuntimeSafetyState(base_config)
-        self.registry = registry if registry is not None else create_default_registry()
-        self.memory = MemoryService(base_config.memory_db_path)
-        self.stt = STTService(base_config)
-        self.tts = TTSService(base_config)
+        self.settings_store = settings_store or SettingsStore(
+            Path(base_config.memory_db_path).parent / "settings.json"
+        )
+        try:
+            self.settings: UserSettings = self.settings_store.load()
+        except PolicyViolationError:
+            self.settings = UserSettings()
+        if self.settings_store.path.is_file():
+            self.base_config = self.settings_store.apply_to_config(base_config)
+        else:
+            self.base_config = base_config
+        self._explicit_registry = registry is not None
+        self.safety_state = RuntimeSafetyState(self.base_config)
+        self.registry = (
+            registry
+            if registry is not None
+            else create_default_registry(disabled=set(self.settings.disabled_adapters))
+        )
+        self.memory = MemoryService(self.base_config.memory_db_path)
+        self.stt = STTService(self.base_config)
+        self.tts = TTSService(self.base_config)
         self.voice_muted = False
         self.tts_consent = False
         self._loop: asyncio.AbstractEventLoop | None = None
-        actions_db_path = base_config.memory_db_path.parent / "actions.db"
+        actions_db_path = self.base_config.memory_db_path.parent / "actions.db"
         self.actions = ControlledActionController(
             actions_db_path,
-            config=base_config,
+            config=self.base_config,
             tts_runner=self._run_tts_from_action,
         )
         self.router = router or OrchestratorRouter(
-            base_config=base_config,
+            base_config=self.base_config,
             safety_state=self.safety_state,
             registry=self.registry,
             memory=self.memory,
             actions=self.actions,
             tts=self.tts,
         )
+
+    def resolved_allowlist_path(self) -> Path:
+        """Return active homelab allowlist path (explicit config or sibling next to settings)."""
+        if self.base_config.homelab_config_path is not None:
+            return Path(self.base_config.homelab_config_path)
+        return self.settings_store.path.parent / "homelab_allowlist.json"
+
+    def apply_settings(self, patch: dict[str, Any], *, actor: str = "operator") -> UserSettings:
+        """Validate, persist, and apply non-secret settings to runtime bridge state."""
+        updated = self.settings_store.save(patch)
+        prev_whisper = self.base_config.whisper_model
+        self.settings = updated
+        self.base_config = self.settings_store.apply_to_config(self.base_config, updated)
+        self.stt._config = self.base_config
+        if prev_whisper != self.base_config.whisper_model:
+            self.stt._whisper_model = None
+        self.tts._config = self.base_config
+        if not self._explicit_registry:
+            self.registry = create_default_registry(disabled=set(updated.disabled_adapters))
+        effective = self.effective_config()
+        self.actions.update_config(effective)
+        self.router.update_runtime(base_config=self.base_config, registry=self.registry)
+        get_audit_logger().record(
+            "settings.update",
+            outcome="updated",
+            actor=actor,
+            details=redact_value(updated.model_dump()),
+        )
+        return updated
 
     def _run_tts_from_action(self, text: str) -> dict[str, Any]:
         loop = self._loop
@@ -408,6 +470,13 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
                 return _json_response(
                     {"error": "Explicit playback consent is required"}, status_code=403
                 )
+            if not preview_id and not ctx.settings.require_tts_preview:
+                raw_text = str(body.get("text", "")).strip()
+                if raw_text:
+                    res = await ctx.tts.speak_text(
+                        raw_text, consent_granted=True, muted=ctx.voice_muted
+                    )
+                    return _json_response(res)
             res = await ctx.tts.speak_preview(
                 preview_id, consent_granted=True, muted=ctx.voice_muted
             )
@@ -450,6 +519,217 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
         except PolicyViolationError as exc:
             return _json_response({"error": redact_text(str(exc))}, status_code=400)
 
+    async def get_settings(_request: Request) -> Response:
+        return _json_response(
+            {
+                "settings": ctx.settings.model_dump(),
+                "safety": ctx.safety_state.snapshot(),
+                "secrets": {
+                    "gemini": gemini_key_status(),
+                    "temu_borg": temu_borg_key_status(),
+                },
+                "available_adapters": list(AVAILABLE_ADAPTERS),
+            }
+        )
+
+    async def update_settings_route(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+            actor = str(body.pop("actor", "operator"))
+            updated = ctx.apply_settings(body, actor=actor)
+            return _json_response(
+                {
+                    "settings": updated.model_dump(),
+                    "safety": ctx.safety_state.snapshot(),
+                    "secrets": {
+                        "gemini": gemini_key_status(),
+                        "temu_borg": temu_borg_key_status(),
+                    },
+                    "available_adapters": list(AVAILABLE_ADAPTERS),
+                }
+            )
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def update_runtime_secret_route(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+            name = str(body.get("name", "")).strip()
+            raw_val = body.get("value")
+            if raw_val is not None and not isinstance(raw_val, str):
+                raise PolicyViolationError("Secret value must be a string or null")
+            set_runtime_secret(name, raw_val)
+            status_payload = (
+                gemini_key_status()
+                if name == "gemini_api_key"
+                else temu_borg_key_status()
+            )
+            audit.record(
+                "settings.secret.update",
+                outcome="updated",
+                actor="operator",
+                details={"name": name, "configured": status_payload["configured"]},
+            )
+            return _json_response({"name": name, **status_payload})
+        except (PolicyViolationError, ValueError) as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def test_gemini_route(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+        candidate = body.get("api_key")
+        if isinstance(candidate, str) and candidate.strip():
+            api_key = candidate.strip()
+            source = "transient_input"
+        else:
+            maybe_key, source = get_gemini_api_key()
+            api_key = maybe_key or ""
+
+        if not api_key:
+            return _json_response(
+                {
+                    "ok": False,
+                    "status": "unconfigured",
+                    "source": source,
+                    "latency_ms": 0.0,
+                    "error": "No Gemini API key is configured",
+                },
+                status_code=400,
+            )
+
+        if ctx.effective_config().mode == "simulated":
+            audit.record("settings.gemini.test", outcome="simulated", details={"source": source})
+            return _json_response(
+                {
+                    "ok": True,
+                    "status": "simulated",
+                    "source": source,
+                    "latency_ms": 0.0,
+                    "model_count": 1,
+                    "error": None,
+                }
+            )
+
+        started = time.monotonic()
+
+        def _ping_gemini() -> int:
+            from google import genai
+
+            client = genai.Client(api_key=api_key)
+            try:
+                pager = client.models.list(config={"page_size": 1})
+                items = list(pager)
+                return len(items)
+            finally:
+                close_fn = getattr(client, "close", None)
+                if callable(close_fn):
+                    close_fn()
+
+        try:
+            count = await asyncio.wait_for(asyncio.to_thread(_ping_gemini), timeout=5.0)
+            latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+            audit.record("settings.gemini.test", outcome="ok", details={"source": source})
+            return _json_response(
+                {
+                    "ok": True,
+                    "status": "connected",
+                    "source": source,
+                    "latency_ms": latency_ms,
+                    "model_count": count,
+                    "error": None,
+                }
+            )
+        except TimeoutError:
+            latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+            audit.record("settings.gemini.test", outcome="timeout", details={"source": source})
+            return _json_response(
+                {
+                    "ok": False,
+                    "status": "timeout",
+                    "source": source,
+                    "latency_ms": latency_ms,
+                    "error": "Gemini connection test timed out after 5s",
+                }
+            )
+        except Exception as exc:
+            latency_ms = round((time.monotonic() - started) * 1000.0, 2)
+            err = redact_text(f"{type(exc).__name__}: {exc}")
+            audit.record("settings.gemini.test", outcome="error", details={"error": err})
+            return _json_response(
+                {
+                    "ok": False,
+                    "status": "error",
+                    "source": source,
+                    "latency_ms": latency_ms,
+                    "error": err,
+                }
+            )
+
+    async def get_allowlist_route(_request: Request) -> Response:
+        allow_path = ctx.resolved_allowlist_path()
+        if not allow_path.is_file():
+            return _json_response(
+                {
+                    "path": str(allow_path),
+                    "services": {},
+                    "nodes": {},
+                    "maintenance_scripts_count": 0,
+                }
+            )
+        try:
+            allow = load_homelab_allowlist(allow_path)
+            data = allow.model_dump(mode="json")
+            return _json_response(
+                {
+                    "path": str(allow_path),
+                    "services": data.get("services", {}),
+                    "nodes": data.get("nodes", {}),
+                    "maintenance_scripts_count": len(data.get("maintenance_scripts", {})),
+                }
+            )
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def save_allowlist_route(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+            allow_path = ctx.resolved_allowlist_path()
+            validated = save_allowlist_services_and_nodes(allow_path, body)
+            ctx.base_config = replace(ctx.base_config, homelab_config_path=allow_path)
+            ctx.actions.update_config(ctx.effective_config())
+            ctx.router.update_runtime(base_config=ctx.base_config)
+            audit.record(
+                "settings.allowlist.update",
+                outcome="updated",
+                actor="operator",
+                details={
+                    "services": len(validated.services),
+                    "nodes": len(validated.nodes),
+                },
+            )
+            data = validated.model_dump(mode="json")
+            return _json_response(
+                {
+                    "path": str(allow_path),
+                    "services": data.get("services", {}),
+                    "nodes": data.get("nodes", {}),
+                    "maintenance_scripts_count": len(data.get("maintenance_scripts", {})),
+                }
+            )
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def voice_devices_route(_request: Request) -> Response:
+        return _json_response(
+            {
+                "devices": list_input_devices(),
+                "selected": ctx.settings.voice_input_device,
+            }
+        )
+
     routes = [
         Route("/internal/health", health, methods=["GET"]),
         Route("/api/status", status, methods=["GET"]),
@@ -483,6 +763,13 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
         Route("/api/voice/tts/play", voice_tts_play, methods=["POST"]),
         Route("/api/voice/tts/stop", voice_tts_stop, methods=["POST"]),
         Route("/api/voice/settings", voice_settings, methods=["POST"]),
+        Route("/api/voice/devices", voice_devices_route, methods=["GET"]),
+        Route("/api/settings", get_settings, methods=["GET"]),
+        Route("/api/settings", update_settings_route, methods=["POST"]),
+        Route("/api/settings/runtime-secret", update_runtime_secret_route, methods=["POST"]),
+        Route("/api/settings/test-gemini", test_gemini_route, methods=["POST"]),
+        Route("/api/settings/allowlist", get_allowlist_route, methods=["GET"]),
+        Route("/api/settings/allowlist", save_allowlist_route, methods=["POST"]),
     ]
 
     async def loopback_and_auth_dispatch(request: Request, call_next: Any) -> Response:
@@ -513,7 +800,7 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
     )
 
 
-def _read_token_from_stdin() -> str:
+def _read_handshake_from_stdin() -> tuple[str, dict[str, str]]:
     raw = sys.stdin.readline()
     if not raw:
         raise PolicyViolationError("Expected JSON token line on stdin")
@@ -523,7 +810,18 @@ def _read_token_from_stdin() -> str:
         raise PolicyViolationError("Invalid JSON token payload on stdin") from exc
     if not isinstance(parsed, dict) or not isinstance(parsed.get("token"), str):
         raise PolicyViolationError("stdin payload must contain string 'token'")
-    return parsed["token"].strip()
+    raw_secrets = parsed.get("secrets")
+    secrets_map: dict[str, str] = {}
+    if isinstance(raw_secrets, dict):
+        for k, v in raw_secrets.items():
+            if isinstance(k, str) and isinstance(v, str) and v.strip():
+                secrets_map[k.strip()] = v.strip()
+    return parsed["token"].strip(), secrets_map
+
+
+def _read_token_from_stdin() -> str:
+    token, _ = _read_handshake_from_stdin()
+    return token
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -534,7 +832,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--token-stdin",
         action="store_true",
-        help="Read 1-line JSON {'token': '...'} handshake from stdin",
+        help="Read 1-line JSON {'token': '...', 'secrets': {...}} handshake from stdin",
     )
     args = parser.parse_args(argv)
 
@@ -549,11 +847,15 @@ def main(argv: list[str] | None = None) -> int:
         get_audit_logger().set_log_path(cfg.audit_log_path)
 
     if args.token_stdin:
-        token = _read_token_from_stdin()
+        token, secrets_map = _read_handshake_from_stdin()
+        for sec_name, sec_val in secrets_map.items():
+            if sec_name in {"gemini_api_key", "temu_borg_api_key"}:
+                set_runtime_secret(sec_name, sec_val)
     else:
         token = os.environ.get("BRIDGE_DESKTOP_TOKEN", "").strip()
 
-    ctx = DesktopBridgeContext(base_config=cfg, bearer_token=token)
+    store = SettingsStore(default_settings_path())
+    ctx = DesktopBridgeContext(base_config=cfg, bearer_token=token, settings_store=store)
     app = create_desktop_app(ctx)
 
     get_audit_logger().record(

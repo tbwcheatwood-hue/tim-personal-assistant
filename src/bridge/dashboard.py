@@ -34,6 +34,27 @@ def build_tool_permissions(
     ]
     if registry.has("lm-studio"):
         perms.append({"tool": "lm_studio_models", "scope": "read-only:lm-studio", "enabled": True})
+    if registry.has("temu-borg"):
+        perms.extend(
+            [
+                {"tool": "temu_borg_status", "scope": "read-only:temu-borg", "enabled": True},
+                {
+                    "tool": "temu_borg_node_identity",
+                    "scope": "read-only:temu-borg",
+                    "enabled": True,
+                },
+                {
+                    "tool": "temu_borg_models",
+                    "scope": "read-only:temu-borg:auth",
+                    "enabled": True,
+                },
+                {
+                    "tool": "temu_borg_orchestrator_status",
+                    "scope": "read-only:temu-borg:auth",
+                    "enabled": True,
+                },
+            ]
+        )
     if registry.has("homelab"):
         perms.extend(
             [

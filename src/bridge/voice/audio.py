@@ -48,6 +48,37 @@ def detect_capture_backend() -> str:
     return "unavailable"
 
 
+def list_input_devices() -> list[dict[str, Any]]:
+    """Return bounded metadata of available audio input devices without crashing."""
+    sd = _load_sounddevice()
+    if sd is None:
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        devices = sd.query_devices()
+        default_in = None
+        try:
+            default_pair = sd.default.device
+            if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 1:
+                default_in = int(default_pair[0])
+        except (TypeError, ValueError, AttributeError):
+            default_in = None
+        for idx, d in enumerate(devices[:32]):
+            channels = int(d.get("max_input_channels", 0))
+            if channels > 0:
+                out.append(
+                    {
+                        "id": str(idx),
+                        "name": str(d.get("name", f"Input {idx}"))[:120],
+                        "channels": channels,
+                        "is_default": default_in == idx,
+                    }
+                )
+    except (OSError, RuntimeError, ValueError) as exc:
+        _LOG.debug("sounddevice device enumeration failed: %s", exc)
+    return out
+
+
 def detect_playback_backend() -> str:
     """Return available audio output backend across Linux (PipeWire/ALSA) and Windows."""
     sd = _load_sounddevice()

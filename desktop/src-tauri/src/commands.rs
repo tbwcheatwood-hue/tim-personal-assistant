@@ -1,4 +1,6 @@
 use crate::bridge::BridgeManager;
+use crate::secrets::{self, SecretStatus};
+use crate::shortcuts::{self, ShortcutCreateResult, ShortcutStatus};
 use reqwest::Method;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -242,4 +244,113 @@ pub async fn update_voice_settings(
     bridge
         .request_json(Method::POST, "/api/voice/settings", Some(Value::Object(body)))
         .await
+}
+
+#[tauri::command]
+pub async fn get_settings(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge.request_json(Method::GET, "/api/settings", None).await
+}
+
+#[tauri::command]
+pub async fn update_settings(
+    bridge: State<'_, Arc<BridgeManager>>,
+    patch: Value,
+) -> Result<Value, String> {
+    bridge
+        .request_json(Method::POST, "/api/settings", Some(patch))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_api_key_status(name: String) -> Result<SecretStatus, String> {
+    secrets::get_secret_status(&name)
+}
+
+#[tauri::command]
+pub async fn set_api_key(
+    bridge: State<'_, Arc<BridgeManager>>,
+    name: String,
+    value: String,
+) -> Result<SecretStatus, String> {
+    let status = secrets::set_secret(&name, &value)?;
+    let _ = bridge
+        .request_json(
+            Method::POST,
+            "/api/settings/runtime-secret",
+            Some(json!({ "name": status.name, "value": value.trim() })),
+        )
+        .await;
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn clear_api_key(
+    bridge: State<'_, Arc<BridgeManager>>,
+    name: String,
+) -> Result<SecretStatus, String> {
+    let status = secrets::clear_secret(&name)?;
+    let _ = bridge
+        .request_json(
+            Method::POST,
+            "/api/settings/runtime-secret",
+            Some(json!({ "name": status.name, "value": Value::Null })),
+        )
+        .await;
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn test_gemini_connection(
+    bridge: State<'_, Arc<BridgeManager>>,
+    api_key: Option<String>,
+) -> Result<Value, String> {
+    let body = match api_key {
+        Some(k) if !k.trim().is_empty() => json!({ "api_key": k.trim() }),
+        _ => json!({}),
+    };
+    bridge
+        .request_json_with_timeout(Method::POST, "/api/settings/test-gemini", Some(body), 15)
+        .await
+}
+
+#[tauri::command]
+pub async fn get_homelab_allowlist(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge
+        .request_json(Method::GET, "/api/settings/allowlist", None)
+        .await
+}
+
+#[tauri::command]
+pub async fn save_homelab_allowlist(
+    bridge: State<'_, Arc<BridgeManager>>,
+    allowlist: Value,
+) -> Result<Value, String> {
+    bridge
+        .request_json(Method::POST, "/api/settings/allowlist", Some(allowlist))
+        .await
+}
+
+#[tauri::command]
+pub async fn get_voice_devices(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge
+        .request_json(Method::GET, "/api/voice/devices", None)
+        .await
+}
+
+#[tauri::command]
+pub async fn check_shortcut_status() -> Result<ShortcutStatus, String> {
+    shortcuts::check_shortcut_status()
+}
+
+#[tauri::command]
+pub async fn create_desktop_shortcut(
+    include_desktop: bool,
+    overwrite: bool,
+) -> Result<ShortcutCreateResult, String> {
+    shortcuts::create_desktop_shortcut(include_desktop, overwrite)
+}
+
+#[tauri::command]
+pub async fn set_launch_on_startup(enabled: bool) -> Result<Value, String> {
+    shortcuts::set_launch_on_startup(enabled)
 }

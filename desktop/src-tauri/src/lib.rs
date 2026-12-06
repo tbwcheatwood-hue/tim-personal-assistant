@@ -1,5 +1,7 @@
 mod bridge;
 mod commands;
+mod secrets;
+mod shortcuts;
 
 use bridge::BridgeManager;
 use std::sync::Arc;
@@ -33,6 +35,18 @@ pub fn run() {
             commands::voice_tts_play,
             commands::voice_tts_stop,
             commands::update_voice_settings,
+            commands::get_settings,
+            commands::update_settings,
+            commands::get_api_key_status,
+            commands::set_api_key,
+            commands::clear_api_key,
+            commands::test_gemini_connection,
+            commands::get_homelab_allowlist,
+            commands::save_homelab_allowlist,
+            commands::get_voice_devices,
+            commands::check_shortcut_status,
+            commands::create_desktop_shortcut,
+            commands::set_launch_on_startup,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

@@ -85,3 +85,21 @@
 - **Reviewed & Tested (Desktop Shell):** `desktop/src/**`, `desktop/src-tauri/src/**`, `desktop/src-tauri/{tauri.conf.json,capabilities/default.json,Cargo.toml}`.
 - **External / Platform Holds:** Live Gemini API end-to-end tool call (`test_live_gemini_api_tool_call_when_key_configured` skipped when `GEMINI_API_KEY` is unset in host env); Windows `.msi`/`.nsis` installer compilation (not runnable natively on Linux host without Windows CI/host).
 - **Out of Scope (Disabled by Default):** Stage 8 remote Streamable HTTP profile (specification-only in `docs/operations.md`).
+
+---
+
+## Cycle 4 — Temu Borg Adapter, Full Settings Menu & Cross-Platform Desktop Shortcut
+- **Feature Branch:** `feature/temu-borg-settings-shortcut` (`tim-personal-assistant`)
+- **Added / Updated Components:**
+  - **Settings & Secure Key Storage:** `src/bridge/settings_store.py`, `src/bridge/policy.py`, `src/bridge/orchestrator/secrets.py`, `src/bridge/voice/audio.py`, `src/bridge/desktop_api.py`, `desktop/src-tauri/src/{secrets,bridge,commands,lib}.rs`, `desktop/src/components/SettingsView.tsx`, `desktop/src/{App,api,types,styles.css}`, `desktop/src/components/ChatView.tsx`.
+  - **Temu Borg Read-Only Adapter:** `src/bridge/adapters/temu_borg.py`, `src/bridge/adapters/registry.py`, `src/bridge/server.py`, `src/bridge/orchestrator/tools.py`, `src/bridge/dashboard.py`, `.gemini/settings.json` (`"trust": false`).
+  - **Desktop Shortcut & Autostart:** `desktop/src-tauri/src/shortcuts.rs`, `desktop/src-tauri/tauri.conf.json` (`bundle.windows` NSIS/WiX), `scripts/create_shortcut.py`.
+- **Verification Summary (Cycle 4):**
+  - `.venv/bin/ruff check .`: `All checks passed!` (exit `0`).
+  - `.venv/bin/bandit -r src -q` & `.venv/bin/bandit -r src scripts -ll -q`: exit `0` (`0` issues).
+  - `.venv/bin/mypy src scripts --ignore-missing-imports`: `Success: no issues found in 33 source files` (exit `0`).
+  - `.venv/bin/pip-audit --local`: `No known vulnerabilities found` (`tim-mcp-bridge 0.2.0` skipped as local package).
+  - `PATH="$PWD/.venv/bin:$PATH" .venv/bin/python scripts/security_audit.py`: `0` findings (`unavailable_external_tools: []`).
+  - **3-Order `pytest` (`102` collected):** `101 passed, 1 skipped` (`normal`, `--reverse`, and `--randomly-seed=20261205` in `10.22s`), including live `tests/integration/test_temu_borg_live.py` against `http://127.0.0.1:8080` and unit/fault tests `test_settings_and_secrets.py`, `test_temu_borg_adapter.py`, and `test_create_shortcut.py`. Only `test_live_gemini_api_tool_call_when_key_configured` skipped (`GEMINI_API_KEY` unset).
+  - **Desktop & Rust:** `npm run typecheck` (`0` errors), `vitest run` (`5 passed`), `vite build` (`38 modules` built), `cargo test` (`5 passed; 0 failed`), and `npx tauri build --bundles deb` (`Tim Personal Assistant_0.2.0_amd64.deb`, `5260866` bytes, SHA-256 `84169ab256de6db8214e54f7c038b21d0bc787bff7076932ad06a0d59ac583bd`).
+- **Remaining Holds:** `GEMINI_API_KEY` live Gemini API end-to-end tool-calling test and Windows `.msi`/`.nsis` installer compilation on a Windows host/CI.

@@ -200,3 +200,93 @@ export interface VoiceTTSPlayResult {
   engine?: string;
   error?: string | null;
 }
+
+export interface SecretStatus {
+  name?: string;
+  configured: boolean;
+  source: string;
+  masked_hint?: string | null;
+}
+
+export interface UserSettings {
+  default_provider: ProviderId;
+  default_gemini_model: string;
+  lm_studio_base_url: string;
+  temu_borg_base_url: string;
+  disabled_adapters: string[];
+  approval_ttl_seconds: number;
+  audit_retention_days: number;
+  audit_max_events: number;
+  voice_input_device: string | null;
+  whisper_model: string;
+  stt_hotkey: string;
+  tts_engine: "auto" | "piper" | "spd-say";
+  require_tts_preview: boolean;
+  theme: "dark-high-contrast" | "dark-slate";
+  font_scale: "normal" | "large";
+  launch_on_startup: boolean;
+}
+
+export interface SettingsResponse {
+  settings: UserSettings;
+  safety: SafetyState;
+  secrets: {
+    gemini: SecretStatus;
+    temu_borg: SecretStatus;
+  };
+  available_adapters: string[];
+}
+
+export interface GeminiTestResult {
+  ok: boolean;
+  status: string;
+  source?: string;
+  latency_ms: number;
+  model_count?: number;
+  error: string | null;
+}
+
+export interface AllowlistServiceEntry {
+  kind: "systemd" | "windows_service" | "http_loopback";
+  unit_name?: string | null;
+  health_url?: string | null;
+  systemd_scope?: "user" | "system";
+  allow_restart?: boolean;
+}
+
+export interface AllowlistNodeEntry {
+  kind: "tailscale" | "http_health";
+  tailscale_name?: string | null;
+  health_url?: string | null;
+}
+
+export interface HomelabAllowlistResponse {
+  path: string;
+  services: Record<string, AllowlistServiceEntry>;
+  nodes: Record<string, AllowlistNodeEntry>;
+  maintenance_scripts_count: number;
+}
+
+export interface VoiceInputDevice {
+  id: string;
+  name: string;
+  channels: number;
+  is_default: boolean;
+}
+
+export interface ShortcutStatus {
+  platform: string;
+  app_menu_path: string;
+  app_menu_exists: boolean;
+  desktop_path?: string | null;
+  desktop_exists: boolean;
+  icon_path?: string | null;
+}
+
+export interface ShortcutCreateResult {
+  created: boolean;
+  needs_confirmation: boolean;
+  existing_paths: string[];
+  written_paths: string[];
+  message: string;
+}

@@ -57,6 +57,28 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "temu_borg_status",
+        "description": "Return read-only health, loaded models, thermals, and VRAM from Temu Borg.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "temu_borg_node_identity",
+        "description": "Return read-only Temu Borg node identity, GPUs, and advertised models.",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "temu_borg_models",
+        "description": "Return Temu Borg /v1/models list (uses configured API key if present).",
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "temu_borg_orchestrator_status",
+        "description": (
+            "Return Temu Borg /orchestrator/status (uses configured API key if present)."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
         "name": "homelab_host_metrics",
         "description": (
             "Return read-only local host CPU, memory, disk, temperature, and GPU telemetry."
@@ -305,6 +327,21 @@ class BridgeToolExecutor:
         self._tts = tts
         self._audit = get_audit_logger()
 
+    def update_runtime(
+        self,
+        *,
+        base_config: BridgeConfig | None = None,
+        registry: AdapterRegistry | None = None,
+        tts: Any = None,
+    ) -> None:
+        """Update base_config, adapter registry, or shared TTS service after settings save."""
+        if base_config is not None:
+            self._base_config = base_config
+        if registry is not None:
+            self._registry = registry
+        if tts is not None:
+            self._tts = tts
+
     def effective_config(self) -> BridgeConfig:
         """Return base config overlaid with live runtime safety flags."""
         return self._safety_state.apply_to(self._base_config)
@@ -383,6 +420,27 @@ class BridgeToolExecutor:
                 else:
                     adapter = self._registry.create_adapter("lm-studio", config)
                     result = await adapter.get_model_inventory()
+            elif name in {
+                "temu_borg_status",
+                "temu_borg_node_identity",
+                "temu_borg_models",
+                "temu_borg_orchestrator_status",
+            }:
+                if not self._registry.has("temu-borg"):
+                    result = {
+                        "service_id": "temu-borg",
+                        "status": "rejected",
+                        "error": "Temu Borg adapter is not registered",
+                    }
+                else:
+                    method_map = {
+                        "temu_borg_status": "check_health",
+                        "temu_borg_node_identity": "get_node_identity",
+                        "temu_borg_models": "get_models",
+                        "temu_borg_orchestrator_status": "get_orchestrator_status",
+                    }
+                    adapter = self._registry.create_adapter("temu-borg", config)
+                    result = await getattr(adapter, method_map[name])()
             elif name == "homelab_host_metrics":
                 if not self._registry.has("homelab"):
                     result = {
@@ -510,7 +568,7 @@ class BridgeToolExecutor:
                     "id": str(result.get("proposal_id", "")),
                 }
             elif name == "action_preview":
-                raw_ttl = args.get("ttl_seconds", 120)
+                raw_ttl = args.get("ttl_seconds", config.approval_ttl_seconds)
                 if isinstance(raw_ttl, bool) or not isinstance(raw_ttl, int):
                     raise PolicyViolationError("ttl_seconds must be an integer")
                 action_args = args.get("args")

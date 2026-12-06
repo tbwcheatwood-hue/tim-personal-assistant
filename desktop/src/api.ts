@@ -5,10 +5,18 @@ import type {
   BridgeLifecycleEvent,
   BridgeStatus,
   ChatStreamEvent,
+  GeminiTestResult,
+  HomelabAllowlistResponse,
   MemoryProposal,
   ModelsResponse,
   ProviderId,
   SafetyState,
+  SecretStatus,
+  SettingsResponse,
+  ShortcutCreateResult,
+  ShortcutStatus,
+  UserSettings,
+  VoiceInputDevice,
   VoiceSTTResult,
   VoiceStatus,
   VoiceTTSPlayResult,
@@ -97,5 +105,36 @@ export const bridgeApi = {
   onChatEvent: (cb: (event: ChatStreamEvent) => void): Promise<UnlistenFn> =>
     listen<ChatStreamEvent>("chat-event", (ev) => cb(ev.payload)),
   onLifecycleEvent: (cb: (event: BridgeLifecycleEvent) => void): Promise<UnlistenFn> =>
-    listen<BridgeLifecycleEvent>("bridge-lifecycle", (ev) => cb(ev.payload))
+    listen<BridgeLifecycleEvent>("bridge-lifecycle", (ev) => cb(ev.payload)),
+  getSettings: (): Promise<SettingsResponse> => invoke("get_settings"),
+  updateSettings: (patch: Partial<UserSettings>): Promise<SettingsResponse> =>
+    invoke("update_settings", { patch }),
+  getApiKeyStatus: (name: "gemini_api_key" | "temu_borg_api_key"): Promise<SecretStatus> =>
+    invoke("get_api_key_status", { name }),
+  setApiKey: (
+    name: "gemini_api_key" | "temu_borg_api_key",
+    value: string
+  ): Promise<SecretStatus> => invoke("set_api_key", { name, value }),
+  clearApiKey: (name: "gemini_api_key" | "temu_borg_api_key"): Promise<SecretStatus> =>
+    invoke("clear_api_key", { name }),
+  testGeminiConnection: (apiKey?: string): Promise<GeminiTestResult> =>
+    invoke("test_gemini_connection", { apiKey: apiKey ?? null }),
+  getHomelabAllowlist: (): Promise<HomelabAllowlistResponse> => invoke("get_homelab_allowlist"),
+  saveHomelabAllowlist: (payload: {
+    services: HomelabAllowlistResponse["services"];
+    nodes: HomelabAllowlistResponse["nodes"];
+  }): Promise<HomelabAllowlistResponse> => invoke("save_homelab_allowlist", { allowlist: payload }),
+  getVoiceDevices: (): Promise<{ devices: VoiceInputDevice[]; selected: string | null }> =>
+    invoke("get_voice_devices"),
+  checkShortcutStatus: (): Promise<ShortcutStatus> => invoke("check_shortcut_status"),
+  createDesktopShortcut: (params: {
+    includeDesktop: boolean;
+    overwrite: boolean;
+  }): Promise<ShortcutCreateResult> =>
+    invoke("create_desktop_shortcut", {
+      includeDesktop: params.includeDesktop,
+      overwrite: params.overwrite
+    }),
+  setLaunchOnStartup: (enabled: boolean): Promise<{ enabled: boolean; detail: string }> =>
+    invoke("set_launch_on_startup", { enabled })
 };

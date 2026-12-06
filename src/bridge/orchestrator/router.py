@@ -65,6 +65,22 @@ class OrchestratorRouter:
         self._lm_studio = lm_studio_provider or LMStudioProvider(self._tool_executor)
         self._sessions: OrderedDict[str, dict[str, Any]] = OrderedDict()
 
+    def update_runtime(
+        self,
+        *,
+        base_config: BridgeConfig | None = None,
+        registry: AdapterRegistry | None = None,
+        tts: Any = None,
+    ) -> None:
+        """Refresh runtime config, adapter registry, or TTS instance after settings updates."""
+        if base_config is not None:
+            self._base_config = base_config
+        if registry is not None:
+            self._registry = registry
+        self._tool_executor.update_runtime(
+            base_config=base_config, registry=registry, tts=tts
+        )
+
     def _get_or_create_session(self, session_id: str | None) -> tuple[str, dict[str, Any]]:
         sid = (session_id or "").strip() or f"sess_{uuid.uuid4().hex[:12]}"
         if sid in self._sessions:

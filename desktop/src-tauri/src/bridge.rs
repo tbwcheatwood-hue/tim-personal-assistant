@@ -212,7 +212,13 @@ impl BridgeManager {
             .map_err(|e| format!("Failed to spawn bridge sidecar: {e}"))?;
 
         if let Some(mut stdin) = child.stdin.take() {
-            let line = serde_json::json!({ "token": token }).to_string() + "\n";
+            let handshake_secrets = crate::secrets::load_all_secrets_for_bridge();
+            let line = serde_json::json!({
+                "token": token,
+                "secrets": handshake_secrets,
+            })
+            .to_string()
+                + "\n";
             stdin
                 .write_all(line.as_bytes())
                 .await

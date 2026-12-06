@@ -144,4 +144,22 @@ def create_default_registry(*, disabled: set[str] | None = None) -> AdapterRegis
             )
         except ModuleNotFoundError:
             pass
+    if "temu-borg" not in disabled_ids:
+        try:
+            mod = importlib.import_module("bridge.adapters.temu_borg")
+            registry.register(
+                AdapterEntry(
+                    service_id="temu-borg",
+                    metadata=dict(mod.ADAPTER_METADATA),
+                    factory=mod.TemuBorgAdapter,
+                    tool_names=(
+                        "temu_borg_status",
+                        "temu_borg_node_identity",
+                        "temu_borg_models",
+                        "temu_borg_orchestrator_status",
+                    ),
+                )
+            )
+        except ModuleNotFoundError:
+            pass
     return registry

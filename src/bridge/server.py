@@ -201,6 +201,68 @@ async def lm_studio_models() -> dict[str, Any]:
     return await adapter.get_model_inventory()
 
 
+async def _call_temu_borg_tool(tool_name: str, method_name: str) -> dict[str, Any]:
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record(f"mcp.{tool_name}", outcome="invalid_config", details={"error": err})
+        return {
+            "service_id": "temu-borg",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+    registry = get_adapter_registry()
+    if not registry.has("temu-borg"):
+        err = "Temu Borg adapter is not registered"
+        audit.record(f"mcp.{tool_name}", outcome="rejected_unavailable", details={"error": err})
+        return {
+            "service_id": "temu-borg",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+    adapter = registry.create_adapter("temu-borg", config)
+    try:
+        res: dict[str, Any] = await getattr(adapter, method_name)()
+        return res
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record(f"mcp.{tool_name}", outcome="rejected", details={"error": err})
+        return {
+            "service_id": "temu-borg",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def temu_borg_status() -> dict[str, Any]:
+    """Return read-only health, loaded models, thermals, and VRAM from local Temu Borg daemon."""
+    return await _call_temu_borg_tool("temu_borg_status", "check_health")
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def temu_borg_node_identity() -> dict[str, Any]:
+    """Return read-only Temu Borg node identity, GPU inventory, and model list."""
+    return await _call_temu_borg_tool("temu_borg_node_identity", "get_node_identity")
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def temu_borg_models() -> dict[str, Any]:
+    """Return Temu Borg /v1/models inventory (requires Bearer key when daemon auth is active)."""
+    return await _call_temu_borg_tool("temu_borg_models", "get_models")
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def temu_borg_orchestrator_status() -> dict[str, Any]:
+    """Return Temu Borg /orchestrator/status (requires Bearer key when daemon auth is active)."""
+    return await _call_temu_borg_tool("temu_borg_orchestrator_status", "get_orchestrator_status")
+
+
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 async def homelab_host_metrics() -> dict[str, Any]:
     """Return bounded read-only local host CPU, memory, disk, temperature, and GPU metrics."""

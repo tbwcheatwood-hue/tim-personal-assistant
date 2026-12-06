@@ -31,7 +31,19 @@ const mocks = vi.hoisted(() => {
     voiceTtsPreview: vi.fn(),
     voiceTtsPlay: vi.fn(),
     voiceTtsStop: vi.fn(),
-    updateVoiceSettings: vi.fn()
+    updateVoiceSettings: vi.fn(),
+    getSettings: vi.fn(),
+    updateSettings: vi.fn(),
+    getApiKeyStatus: vi.fn(),
+    setApiKey: vi.fn(),
+    clearApiKey: vi.fn(),
+    testGeminiConnection: vi.fn(),
+    getHomelabAllowlist: vi.fn(),
+    saveHomelabAllowlist: vi.fn(),
+    getVoiceDevices: vi.fn(),
+    checkShortcutStatus: vi.fn(),
+    createDesktopShortcut: vi.fn(),
+    setLaunchOnStartup: vi.fn()
   };
 });
 
@@ -56,6 +68,18 @@ vi.mock("../api", () => ({
     voiceTtsPlay: mocks.voiceTtsPlay,
     voiceTtsStop: mocks.voiceTtsStop,
     updateVoiceSettings: mocks.updateVoiceSettings,
+    getSettings: mocks.getSettings,
+    updateSettings: mocks.updateSettings,
+    getApiKeyStatus: mocks.getApiKeyStatus,
+    setApiKey: mocks.setApiKey,
+    clearApiKey: mocks.clearApiKey,
+    testGeminiConnection: mocks.testGeminiConnection,
+    getHomelabAllowlist: mocks.getHomelabAllowlist,
+    saveHomelabAllowlist: mocks.saveHomelabAllowlist,
+    getVoiceDevices: mocks.getVoiceDevices,
+    checkShortcutStatus: mocks.checkShortcutStatus,
+    createDesktopShortcut: mocks.createDesktopShortcut,
+    setLaunchOnStartup: mocks.setLaunchOnStartup,
     onChatEvent: async (cb: (ev: ChatStreamEvent) => void) => {
       mocks.chatHandler = cb;
       return () => {
@@ -73,6 +97,51 @@ describe("Tim Personal Assistant Desktop UI", () => {
       read_only_mode: true,
       actions_enabled: false,
       kill_switch: false
+    });
+    mocks.getSettings.mockResolvedValue({
+      settings: {
+        default_provider: "gemini",
+        default_gemini_model: "gemini-4-hydrogen",
+        lm_studio_base_url: "http://127.0.0.1:1234",
+        temu_borg_base_url: "http://127.0.0.1:8080",
+        disabled_adapters: [],
+        approval_ttl_seconds: 120,
+        audit_retention_days: 30,
+        audit_max_events: 200,
+        voice_input_device: null,
+        whisper_model: "base.en",
+        stt_hotkey: "Ctrl+Shift+M",
+        tts_engine: "auto",
+        require_tts_preview: true,
+        theme: "dark-high-contrast",
+        font_scale: "normal",
+        launch_on_startup: false
+      },
+      safety: { read_only_mode: true, actions_enabled: false, kill_switch: false },
+      secrets: {
+        gemini: { configured: false, source: "none", masked_hint: null },
+        temu_borg: { configured: false, source: "none", masked_hint: null }
+      },
+      available_adapters: ["lm-studio", "temu-borg", "homelab", "calendar-tasks", "voice"]
+    });
+    mocks.getApiKeyStatus.mockResolvedValue({
+      configured: false,
+      source: "none",
+      masked_hint: null
+    });
+    mocks.getHomelabAllowlist.mockResolvedValue({
+      path: "/home/user/.config/tim-personal-assistant/homelab_allowlist.json",
+      services: {},
+      nodes: {},
+      maintenance_scripts_count: 0
+    });
+    mocks.getVoiceDevices.mockResolvedValue({ devices: [], selected: null });
+    mocks.checkShortcutStatus.mockResolvedValue({
+      platform: "linux",
+      app_menu_path: "/home/user/.local/share/applications/tim-assistant.desktop",
+      app_menu_exists: false,
+      desktop_path: "/home/user/Desktop/tim-assistant.desktop",
+      desktop_exists: false
     });
     mocks.getVoiceStatus.mockResolvedValue({
       service_id: "voice",
@@ -358,5 +427,108 @@ describe("Tim Personal Assistant Desktop UI", () => {
     unmount();
     resolveDelayed(unlistenSpy);
     await waitFor(() => expect(unlistenSpy).toHaveBeenCalledTimes(1));
+  });
+
+  it("manages Settings tabs, masked API keys, adapter toggles, and shortcut overwrite confirmation", async () => {
+    mocks.setApiKey.mockResolvedValue({
+      name: "gemini_api_key",
+      configured: true,
+      source: "keyring",
+      masked_hint: "...9999"
+    });
+    mocks.testGeminiConnection.mockResolvedValue({
+      ok: true,
+      status: "connected",
+      latency_ms: 42.1,
+      error: null
+    });
+    mocks.clearApiKey.mockResolvedValue({
+      name: "gemini_api_key",
+      configured: false,
+      source: "none",
+      masked_hint: null
+    });
+    mocks.updateSettings.mockResolvedValue({
+      settings: {
+        default_provider: "gemini",
+        default_gemini_model: "gemini-4-hydrogen",
+        lm_studio_base_url: "http://127.0.0.1:1234",
+        temu_borg_base_url: "http://127.0.0.1:8080",
+        disabled_adapters: ["voice"],
+        approval_ttl_seconds: 120,
+        audit_retention_days: 30,
+        audit_max_events: 200,
+        voice_input_device: null,
+        whisper_model: "base.en",
+        stt_hotkey: "Ctrl+Shift+M",
+        tts_engine: "auto",
+        require_tts_preview: true,
+        theme: "dark-high-contrast",
+        font_scale: "normal",
+        launch_on_startup: false
+      },
+      safety: { read_only_mode: true, actions_enabled: false, kill_switch: false },
+      secrets: {
+        gemini: { configured: false, source: "none", masked_hint: null },
+        temu_borg: { configured: false, source: "none", masked_hint: null }
+      },
+      available_adapters: ["lm-studio", "temu-borg", "homelab", "calendar-tasks", "voice"]
+    });
+    mocks.createDesktopShortcut
+      .mockResolvedValueOnce({
+        created: false,
+        needs_confirmation: true,
+        existing_paths: ["/home/user/.local/share/applications/tim-assistant.desktop"],
+        written_paths: [],
+        message: "Confirmation required"
+      })
+      .mockResolvedValueOnce({
+        created: true,
+        needs_confirmation: false,
+        existing_paths: [],
+        written_paths: ["/home/user/.local/share/applications/tim-assistant.desktop"],
+        message: "Shortcut repaired"
+      });
+
+    render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: "Settings" }));
+    await waitFor(() => expect(screen.getByTestId("settings-view")).toBeInTheDocument());
+
+    const keyInput = screen.getByTestId("gemini-api-key-input");
+    expect(keyInput).toHaveAttribute("type", "password");
+    fireEvent.click(screen.getByTestId("toggle-gemini-key-vis"));
+    expect(keyInput).toHaveAttribute("type", "text");
+
+    fireEvent.change(keyInput, { target: { value: "AIzaFakeSecretKey9999" } });
+    fireEvent.click(screen.getByTestId("save-gemini-key-btn"));
+    await waitFor(() => expect(mocks.setApiKey).toHaveBeenCalledWith("gemini_api_key", "AIzaFakeSecretKey9999"));
+    expect(keyInput).toHaveValue("");
+
+    fireEvent.click(screen.getByTestId("test-gemini-key-btn"));
+    await waitFor(() => expect(screen.getByTestId("gemini-test-result")).toHaveTextContent("connected"));
+
+    fireEvent.click(screen.getByTestId("clear-gemini-key-btn"));
+    await waitFor(() => expect(mocks.clearApiKey).toHaveBeenCalledWith("gemini_api_key"));
+
+    // Adapters & Homelab section
+    fireEvent.click(screen.getByTestId("settings-subtab-adapters"));
+    fireEvent.click(screen.getByTestId("adapter-toggle-voice"));
+    fireEvent.click(screen.getByTestId("save-adapters-btn"));
+    await waitFor(() =>
+      expect(mocks.updateSettings).toHaveBeenCalledWith({ disabled_adapters: ["voice"] })
+    );
+
+    // Appearance & System -> Shortcut overwrite prompt
+    fireEvent.click(screen.getByTestId("settings-subtab-system"));
+    fireEvent.click(screen.getByTestId("create-shortcut-btn"));
+    await waitFor(() => expect(screen.getByTestId("shortcut-overwrite-confirm")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByTestId("confirm-overwrite-shortcut-btn"));
+    await waitFor(() =>
+      expect(mocks.createDesktopShortcut).toHaveBeenLastCalledWith({
+        includeDesktop: true,
+        overwrite: true
+      })
+    );
   });
 });
