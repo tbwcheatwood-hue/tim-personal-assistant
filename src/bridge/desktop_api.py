@@ -33,6 +33,8 @@ from bridge.policy import (
     utc_now_iso,
 )
 from bridge.version import get_version
+from bridge.voice.stt import STTService
+from bridge.voice.tts import TTSService
 
 MAX_JSON_BODY_BYTES = 64 * 1024
 MIN_BEARER_TOKEN_LEN = 32
@@ -67,6 +69,10 @@ class DesktopBridgeContext:
         self.memory = MemoryService(base_config.memory_db_path)
         actions_db_path = base_config.memory_db_path.parent / "actions.db"
         self.actions = ControlledActionController(actions_db_path, config=base_config)
+        self.stt = STTService(base_config)
+        self.tts = TTSService(base_config)
+        self.voice_muted = False
+        self.tts_consent = False
         self.router = router or OrchestratorRouter(
             base_config=base_config,
             safety_state=self.safety_state,
@@ -323,6 +329,92 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
         except PolicyViolationError as exc:
             return _json_response({"error": redact_text(str(exc))}, status_code=400)
 
+    async def voice_status(_request: Request) -> Response:
+        cfg = ctx.effective_config()
+        if ctx.registry.has("voice"):
+            adapter = ctx.registry.create_adapter("voice", cfg)
+            caps = await adapter.get_capabilities()
+        else:
+            caps = {"service_id": "voice", "status": "unavailable"}
+        return _json_response(
+            {
+                **caps,
+                "recording": ctx.stt.is_recording,
+                "muted": ctx.voice_muted,
+                "tts_consent": ctx.tts_consent,
+            }
+        )
+
+    async def voice_stt_start(_request: Request) -> Response:
+        try:
+            return _json_response(await ctx.stt.start_recording())
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def voice_stt_stop(_request: Request) -> Response:
+        try:
+            return _json_response(await ctx.stt.stop_and_transcribe())
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def voice_tts_preview(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+            return _json_response(ctx.tts.preview(str(body.get("text", ""))))
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def voice_tts_play(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+            preview_id = str(body.get("preview_id", ""))
+            consent = body.get("consent_granted")
+            if consent is not True and not ctx.tts_consent:
+                return _json_response(
+                    {"error": "Explicit playback consent is required"}, status_code=403
+                )
+            res = await ctx.tts.speak_preview(
+                preview_id, consent_granted=True, muted=ctx.voice_muted
+            )
+            return _json_response(res)
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def voice_tts_stop(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+            if body.get("mute") is True:
+                ctx.voice_muted = True
+            res = await ctx.tts.stop()
+            return _json_response({**res, "muted": ctx.voice_muted})
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
+    async def voice_settings(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+            if "muted" in body:
+                if not isinstance(body["muted"], bool):
+                    raise PolicyViolationError("muted must be a boolean")
+                ctx.voice_muted = body["muted"]
+                if ctx.voice_muted:
+                    await ctx.tts.stop()
+            if "tts_consent" in body:
+                if not isinstance(body["tts_consent"], bool):
+                    raise PolicyViolationError("tts_consent must be a boolean")
+                ctx.tts_consent = body["tts_consent"]
+            audit.record(
+                "voice.settings.update",
+                outcome="updated",
+                actor="operator",
+                details={"muted": ctx.voice_muted, "tts_consent": ctx.tts_consent},
+            )
+            return _json_response(
+                {"muted": ctx.voice_muted, "tts_consent": ctx.tts_consent}
+            )
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+
     routes = [
         Route("/internal/health", health, methods=["GET"]),
         Route("/api/status", status, methods=["GET"]),
@@ -349,6 +441,13 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
         Route("/api/actions/{approval_id}/cancel", cancel_action, methods=["POST"]),
         Route("/api/safety", get_safety, methods=["GET"]),
         Route("/api/safety", update_safety, methods=["POST"]),
+        Route("/api/voice/status", voice_status, methods=["GET"]),
+        Route("/api/voice/stt/start", voice_stt_start, methods=["POST"]),
+        Route("/api/voice/stt/stop", voice_stt_stop, methods=["POST"]),
+        Route("/api/voice/tts/preview", voice_tts_preview, methods=["POST"]),
+        Route("/api/voice/tts/play", voice_tts_play, methods=["POST"]),
+        Route("/api/voice/tts/stop", voice_tts_stop, methods=["POST"]),
+        Route("/api/voice/settings", voice_settings, methods=["POST"]),
     ]
 
     async def loopback_and_auth_dispatch(request: Request, call_next: Any) -> Response:

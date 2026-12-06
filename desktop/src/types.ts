@@ -158,3 +158,45 @@ export interface BridgeLifecycleEvent {
   detail?: string | null;
   restarts: number;
 }
+
+export interface VoiceStatus {
+  service_id: string;
+  status: string;
+  stt_engine?: string;
+  tts_engine?: string;
+  capture_backend?: string;
+  playback_backend?: string;
+  recording: boolean;
+  muted: boolean;
+  tts_consent: boolean;
+}
+
+export interface VoiceSTTResult {
+  status: string;
+  text: string;
+  language?: string | null;
+  duration?: number;
+  speech_detected: boolean;
+  simulated?: boolean;
+  untrusted_data: boolean;
+  error?: string | null;
+}
+
+export interface VoiceTTSPreview {
+  preview_id: string;
+  text: string;
+  char_count: number;
+  engine: string;
+  status: string;
+  playback_allowed: boolean;
+  consent_required: boolean;
+  simulated?: boolean;
+}
+
+export interface VoiceTTSPlayResult {
+  preview_id?: string;
+  played: boolean;
+  status: string;
+  engine?: string;
+  error?: string | null;
+}

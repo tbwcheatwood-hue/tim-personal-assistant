@@ -13,7 +13,9 @@ import type {
   MemoryProposal,
   ModelsResponse,
   ProviderId,
-  SafetyState
+  SafetyState,
+  VoiceStatus,
+  VoiceTTSPreview
 } from "./types";
 
 type ActiveTab = "chat" | "approvals" | "observability";
@@ -41,6 +43,9 @@ export const App: React.FC = () => {
   const [streaming, setStreaming] = useState(false);
   const [safetyBusy, setSafetyBusy] = useState(false);
   const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [voiceStatus, setVoiceStatus] = useState<VoiceStatus | null>(null);
+  const [recording, setRecording] = useState(false);
+  const [ttsPreview, setTtsPreview] = useState<VoiceTTSPreview | null>(null);
 
   const pollInFlight = useRef(false);
   const activeReqRef = useRef<string | null>(null);
@@ -89,15 +94,26 @@ export const App: React.FC = () => {
     }
   }, []);
 
+  const refreshVoice = useCallback(async () => {
+    try {
+      const vs = await bridgeApi.getVoiceStatus();
+      setVoiceStatus(vs);
+      setRecording(Boolean(vs.recording));
+    } catch {
+      // Optional voice status check.
+    }
+  }, []);
+
   useEffect(() => {
     void refreshStatus();
     void refreshModels();
     void refreshQueue();
+    void refreshVoice();
     const id = window.setInterval(() => {
       void refreshStatus();
     }, 5000);
     return () => window.clearInterval(id);
-  }, [refreshModels, refreshQueue, refreshStatus]);
+  }, [refreshModels, refreshQueue, refreshStatus, refreshVoice]);
 
   useEffect(() => {
     let unlistenChat: (() => void) | undefined;
@@ -325,6 +341,102 @@ export const App: React.FC = () => {
     }
   };
 
+  const handleToggleMic = async (autoSubmit: boolean): Promise<string | null> => {
+    setErrorBanner(null);
+    try {
+      if (!recording) {
+        await bridgeApi.voiceSttStart();
+        setRecording(true);
+        return null;
+      }
+      const res = await bridgeApi.voiceSttStop();
+      setRecording(false);
+      const text = (res.text || "").trim();
+      if (!text) {
+        return null;
+      }
+      if (autoSubmit) {
+        await handleSend(text);
+        return null;
+      }
+      return text;
+    } catch (err) {
+      setRecording(false);
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+      return null;
+    }
+  };
+
+  const handlePreviewSpeech = async (text: string) => {
+    setErrorBanner(null);
+    try {
+      const preview = await bridgeApi.voiceTtsPreview(text);
+      setTtsPreview(preview);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handlePlayPreview = async (previewId: string) => {
+    setErrorBanner(null);
+    try {
+      await bridgeApi.voiceTtsPlay(previewId, true);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleStopPlayback = async () => {
+    setErrorBanner(null);
+    try {
+      await bridgeApi.voiceTtsStop(false);
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleMute = async () => {
+    setErrorBanner(null);
+    try {
+      const nextMuted = !voiceStatus?.muted;
+      const updated = await bridgeApi.updateVoiceSettings({ muted: nextMuted });
+      setVoiceStatus((prev) =>
+        prev
+          ? { ...prev, muted: updated.muted, tts_consent: updated.tts_consent }
+          : {
+              service_id: "voice",
+              status: "healthy",
+              recording,
+              muted: updated.muted,
+              tts_consent: updated.tts_consent
+            }
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleToggleTtsConsent = async () => {
+    setErrorBanner(null);
+    try {
+      const nextConsent = !voiceStatus?.tts_consent;
+      const updated = await bridgeApi.updateVoiceSettings({ ttsConsent: nextConsent });
+      setVoiceStatus((prev) =>
+        prev
+          ? { ...prev, muted: updated.muted, tts_consent: updated.tts_consent }
+          : {
+              service_id: "voice",
+              status: "healthy",
+              recording,
+              muted: updated.muted,
+              tts_consent: updated.tts_consent
+            }
+      );
+    } catch (err) {
+      setErrorBanner(err instanceof Error ? err.message : String(err));
+    }
+  };
+
   const pendingActionCount = actions.filter((a) => a.status === "pending" && !a.is_expired).length;
   const pendingTotal = proposals.length + pendingActionCount;
 
@@ -385,6 +497,9 @@ export const App: React.FC = () => {
               model={model}
               messages={messages}
               streaming={streaming}
+              voiceStatus={voiceStatus}
+              recording={recording}
+              ttsPreview={ttsPreview}
               onSelectModel={(p, m) => {
                 setProvider(p);
                 setModel(m);
@@ -395,6 +510,13 @@ export const App: React.FC = () => {
                 setSessionId(null);
                 setMessages([]);
               }}
+              onToggleMic={(autoSubmit) => handleToggleMic(autoSubmit)}
+              onPreviewSpeech={(text) => void handlePreviewSpeech(text)}
+              onPlayPreview={(id) => void handlePlayPreview(id)}
+              onDismissPreview={() => setTtsPreview(null)}
+              onStopPlayback={() => void handleStopPlayback()}
+              onToggleMute={() => void handleToggleMute()}
+              onToggleTtsConsent={() => void handleToggleTtsConsent()}
             />
           ) : null}
 

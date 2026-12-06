@@ -182,6 +182,13 @@ ALLOWLISTED_SERVICES: dict[str, ServiceSpec] = {
         health_path="",
         models_path="",
     ),
+    "voice": ServiceSpec(
+        service_id="voice",
+        owner="local-voice",
+        permission_scope="read-only:capabilities,tts-preview",
+        health_path="",
+        models_path="",
+    ),
 }
 
 
@@ -203,6 +210,10 @@ class BridgeConfig:
     calendar_sync_enabled: bool = False
     calendar_sync_provider: str = "none"
     calendar_sync_url: str | None = None
+    whisper_model: str = "base.en"
+    whisper_device: str = "auto"
+    piper_model_path: Path | None = None
+    voice_max_seconds: int = 30
 
     def __post_init__(self) -> None:
         if self.mode not in {"live", "simulated"}:
@@ -232,6 +243,13 @@ class BridgeConfig:
             )
         else:
             object.__setattr__(self, "calendar_sync_url", None)
+
+        w_dev = (self.whisper_device or "auto").strip().lower()
+        if w_dev not in {"auto", "cpu", "cuda"}:
+            raise PolicyViolationError(f"Invalid whisper_device: {self.whisper_device!r}")
+        object.__setattr__(self, "whisper_device", w_dev)
+        if not (3 <= int(self.voice_max_seconds) <= 30):
+            raise PolicyViolationError("voice_max_seconds must be between 3 and 30")
 
     def resolved_calendar_db_path(self) -> Path:
         """Return explicit calendar_db_path or sibling calendar_tasks.db next to memory.db."""
@@ -281,6 +299,13 @@ class BridgeConfig:
         cal_sync_enabled = _parse_bool_env("BRIDGE_CALENDAR_SYNC_ENABLED", False)
         cal_sync_provider = os.environ.get("BRIDGE_CALENDAR_SYNC_PROVIDER", "none")
         cal_sync_url = os.environ.get("BRIDGE_CALENDAR_SYNC_URL")
+        whisper_model = os.environ.get("BRIDGE_WHISPER_MODEL", "base.en").strip() or "base.en"
+        whisper_device = os.environ.get("BRIDGE_WHISPER_DEVICE", "auto").strip() or "auto"
+        piper_raw = os.environ.get("BRIDGE_PIPER_MODEL")
+        piper_model_path = (
+            Path(piper_raw).expanduser() if piper_raw and piper_raw.strip() else None
+        )
+        voice_max_seconds = int(os.environ.get("BRIDGE_VOICE_MAX_SECONDS", 30))
         return cls(
             mode=mode,
             read_only_mode=read_only_mode,
@@ -296,6 +321,10 @@ class BridgeConfig:
             calendar_sync_enabled=cal_sync_enabled,
             calendar_sync_provider=cal_sync_provider,
             calendar_sync_url=cal_sync_url,
+            whisper_model=whisper_model,
+            whisper_device=whisper_device,
+            piper_model_path=piper_model_path,
+            voice_max_seconds=voice_max_seconds,
         )
 
 

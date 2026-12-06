@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import hashlib
 import hmac
 import json
@@ -111,6 +113,15 @@ def _load_calendar_module_or_deny(*, for_execution: bool) -> Any:
     return calendar_tasks
 
 
+def _load_voice_tts_module_or_deny(*, for_execution: bool) -> Any:
+    try:
+        from bridge.voice import tts
+    except ModuleNotFoundError as exc:
+        err = "Voice TTS module is not installed"
+        raise ActionDeniedError(err) if for_execution else PolicyViolationError(err) from exc
+    return tts
+
+
 def _run_fixed_argv(argv: list[str], timeout_seconds: float) -> tuple[int, str, str]:
     # shell=False on allowlisted unit or SHA-256-verified path
     proc = subprocess.run(  # nosec B603
@@ -138,6 +149,7 @@ class ControlledActionController:
             "calendar_event_create",
             "calendar_event_update",
             "calendar_event_delete",
+            "voice_speak_text",
         }
     )
 
@@ -149,6 +161,7 @@ class ControlledActionController:
         hmac_secret: bytes | None = None,
         quota_per_hour: int = DEFAULT_QUOTA_PER_HOUR,
         command_runner: Callable[[list[str], float], tuple[int, str, str]] | None = None,
+        tts_runner: Callable[[str], dict[str, Any]] | None = None,
     ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,6 +169,7 @@ class ControlledActionController:
         self._secret = hmac_secret or secrets.token_bytes(32)
         self._quota_per_hour = max(1, quota_per_hour)
         self._command_runner = command_runner or _run_fixed_argv
+        self._tts_runner = tts_runner
         self._audit = get_audit_logger()
         self._init_db()
 
@@ -441,6 +455,13 @@ class ControlledActionController:
                 canonical_del["title"] = existing["title"]
                 canonical_del["start_at"] = existing["start_at"]
             return canonical_del
+
+        if action_name == "voice_speak_text":
+            tts_mod = _load_voice_tts_module_or_deny(for_execution=for_execution)
+            unknown = set(args.keys()) - {"text"}
+            if unknown:
+                raise PolicyViolationError(f"Unsupported action arguments: {sorted(unknown)}")
+            return {"text": tts_mod.validate_tts_text(args.get("text"))}
 
         raise PolicyViolationError(f"Unsupported action: {action_name!r}")
 
@@ -1096,6 +1117,34 @@ class ControlledActionController:
                     "idempotency_key": idempotency_key,
                     "idempotent_replay": False,
                 }
+
+        if action_name == "voice_speak_text":
+            text = str(validated_args["text"])
+            if self._tts_runner is not None:
+                speech_res = self._tts_runner(text)
+            else:
+                tts_mod = _load_voice_tts_module_or_deny(for_execution=True)
+                svc = tts_mod.TTSService(self._config)
+
+                async def _speak() -> dict[str, Any]:
+                    return dict(await svc.speak_text(text, consent_granted=True, muted=False))
+
+                try:
+                    asyncio.get_running_loop()
+                except RuntimeError:
+                    speech_res = asyncio.run(_speak())
+                else:
+                    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+                        speech_res = pool.submit(asyncio.run, _speak()).result(timeout=35.0)
+            return {
+                "executed": True,
+                "approval_id": approval_id,
+                "action_name": action_name,
+                "speech": speech_res,
+                "executed_at": now_iso,
+                "idempotency_key": idempotency_key,
+                "idempotent_replay": False,
+            }
 
         raise ActionDeniedError(f"Unsupported action: {action_name!r}")
 

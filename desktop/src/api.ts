@@ -8,7 +8,11 @@ import type {
   MemoryProposal,
   ModelsResponse,
   ProviderId,
-  SafetyState
+  SafetyState,
+  VoiceSTTResult,
+  VoiceStatus,
+  VoiceTTSPlayResult,
+  VoiceTTSPreview
 } from "./types";
 
 export const bridgeApi = {
@@ -73,6 +77,23 @@ export const bridgeApi = {
       killSwitch: patch.killSwitch ?? null
     }),
   restartBridge: (): Promise<void> => invoke("restart_bridge"),
+  getVoiceStatus: (): Promise<VoiceStatus> => invoke("get_voice_status"),
+  voiceSttStart: (): Promise<Record<string, unknown>> => invoke("voice_stt_start"),
+  voiceSttStop: (): Promise<VoiceSTTResult> => invoke("voice_stt_stop"),
+  voiceTtsPreview: (text: string): Promise<VoiceTTSPreview> =>
+    invoke("voice_tts_preview", { text }),
+  voiceTtsPlay: (previewId: string, consentGranted: boolean): Promise<VoiceTTSPlayResult> =>
+    invoke("voice_tts_play", { previewId, consentGranted }),
+  voiceTtsStop: (mute = false): Promise<Record<string, unknown>> =>
+    invoke("voice_tts_stop", { mute }),
+  updateVoiceSettings: (patch: {
+    muted?: boolean;
+    ttsConsent?: boolean;
+  }): Promise<{ muted: boolean; tts_consent: boolean }> =>
+    invoke("update_voice_settings", {
+      muted: patch.muted ?? null,
+      ttsConsent: patch.ttsConsent ?? null
+    }),
   onChatEvent: (cb: (event: ChatStreamEvent) => void): Promise<UnlistenFn> =>
     listen<ChatStreamEvent>("chat-event", (ev) => cb(ev.payload)),
   onLifecycleEvent: (cb: (event: BridgeLifecycleEvent) => void): Promise<UnlistenFn> =>

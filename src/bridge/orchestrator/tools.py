@@ -148,6 +148,31 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "voice_capabilities",
+        "description": "Inspect local STT/TTS engines and audio backends without playing audio.",
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "required": [],
+        },
+    },
+    {
+        "name": "voice_tts_preview",
+        "description": (
+            "Stage a speech text preview without playing audio (consent required for playback)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Short speech preview text (1-1000 chars).",
+                }
+            },
+            "required": ["text"],
+        },
+    },
+    {
         "name": "memory_search",
         "description": (
             "Search approved shared memory records within one project namespace "
@@ -224,8 +249,8 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
             "Queue a side-effect-free controlled action preview for human approval "
             "(bounded_text_preview, homelab_restart_service, homelab_run_maintenance_script, "
             "calendar_task_create, calendar_task_update, calendar_task_complete, "
-            "calendar_event_create, calendar_event_update, or calendar_event_delete). "
-            "Never executes or mints an approval token."
+            "calendar_event_create, calendar_event_update, calendar_event_delete, or "
+            "voice_speak_text). Never executes or mints an approval token."
         ),
         "parameters": {
             "type": "object",
@@ -432,6 +457,26 @@ class BridgeToolExecutor:
                     if raw_date is not None and not isinstance(raw_date, str):
                         raise PolicyViolationError("date must be a string")
                     result = await adapter.daily_briefing(date=raw_date)
+            elif name == "voice_capabilities":
+                if not self._registry.has("voice"):
+                    result = {
+                        "service_id": "voice",
+                        "status": "rejected",
+                        "error": "Voice adapter is not registered",
+                    }
+                else:
+                    adapter = self._registry.create_adapter("voice", config)
+                    result = await adapter.get_capabilities()
+            elif name == "voice_tts_preview":
+                if not self._registry.has("voice"):
+                    result = {
+                        "service_id": "voice",
+                        "status": "rejected",
+                        "error": "Voice adapter is not registered",
+                    }
+                else:
+                    adapter = self._registry.create_adapter("voice", config)
+                    result = await adapter.tts_preview(str(args.get("text", "")))
             elif name == "memory_search":
                 raw_limit = args.get("limit", 10)
                 if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):

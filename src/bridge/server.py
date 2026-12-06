@@ -418,6 +418,53 @@ async def daily_briefing(date: str | None = None) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def voice_capabilities() -> dict[str, Any]:
+    """Return local STT/TTS engine and audio backend capabilities without playing audio."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.voice_capabilities", outcome="invalid_config", details={"error": err})
+        return {"service_id": "voice", "status": "rejected", "untrusted_data": True, "error": err}
+    registry = get_adapter_registry()
+    if not registry.has("voice"):
+        err = "Voice adapter is not registered"
+        audit.record(
+            "mcp.voice_capabilities", outcome="rejected_unavailable", details={"error": err}
+        )
+        return {"service_id": "voice", "status": "rejected", "untrusted_data": True, "error": err}
+    adapter = registry.create_adapter("voice", config)
+    return await adapter.get_capabilities()
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def voice_tts_preview(text: str) -> dict[str, Any]:
+    """Validate and stage a TTS text preview (Stage 05: never plays audio without consent)."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.voice_tts_preview", outcome="invalid_config", details={"error": err})
+        return {"service_id": "voice", "status": "rejected", "error": err}
+    registry = get_adapter_registry()
+    if not registry.has("voice"):
+        err = "Voice adapter is not registered"
+        audit.record(
+            "mcp.voice_tts_preview", outcome="rejected_unavailable", details={"error": err}
+        )
+        return {"service_id": "voice", "status": "rejected", "error": err}
+    adapter = registry.create_adapter("voice", config)
+    try:
+        return await adapter.tts_preview(text)
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.voice_tts_preview", outcome="rejected", details={"error": err})
+        return {"service_id": "voice", "status": "rejected", "error": err}
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def memory_search(namespace: str, query: str = "", limit: int = 10) -> dict[str, Any]:
     """Search approved shared memory records within one namespace (returned as untrusted data)."""
     try:

@@ -18,6 +18,14 @@ dependencies = [
     "psutil>=6.0.0",
 ]
 
+[project.optional-dependencies]
+voice = [
+    "numpy>=2.0.0",
+    "sounddevice>=0.5.0",
+    "faster-whisper>=1.1.0",
+    "piper-tts>=1.2.0",
+]
+
 [dependency-groups]
 dev = [
     "pytest>=8.0.0",

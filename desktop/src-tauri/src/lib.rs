@@ -26,6 +26,13 @@ pub fn run() {
             commands::get_safety_state,
             commands::update_safety_state,
             commands::restart_bridge,
+            commands::get_voice_status,
+            commands::voice_stt_start,
+            commands::voice_stt_stop,
+            commands::voice_tts_preview,
+            commands::voice_tts_play,
+            commands::voice_tts_stop,
+            commands::update_voice_settings,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();

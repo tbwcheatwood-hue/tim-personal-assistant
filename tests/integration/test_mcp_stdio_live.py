@@ -61,6 +61,8 @@ async def test_live_mcp_stdio_and_lm_studio_cross_check(tmp_path: Path) -> None:
                 "calendar_upcoming_events",
                 "tasks_search",
                 "daily_briefing",
+                "voice_capabilities",
+                "voice_tts_preview",
                 "memory_search",
                 "memory_get",
                 "memory_propose",

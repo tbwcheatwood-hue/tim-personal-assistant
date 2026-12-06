@@ -23,7 +23,14 @@ const mocks = vi.hoisted(() => {
     approveAndExecuteAction: vi.fn(),
     rejectAction: vi.fn(),
     cancelAction: vi.fn(),
-    restartBridge: vi.fn()
+    restartBridge: vi.fn(),
+    getVoiceStatus: vi.fn(),
+    voiceSttStart: vi.fn(),
+    voiceSttStop: vi.fn(),
+    voiceTtsPreview: vi.fn(),
+    voiceTtsPlay: vi.fn(),
+    voiceTtsStop: vi.fn(),
+    updateVoiceSettings: vi.fn()
   };
 });
 
@@ -41,6 +48,13 @@ vi.mock("../api", () => ({
     rejectAction: mocks.rejectAction,
     cancelAction: mocks.cancelAction,
     restartBridge: mocks.restartBridge,
+    getVoiceStatus: mocks.getVoiceStatus,
+    voiceSttStart: mocks.voiceSttStart,
+    voiceSttStop: mocks.voiceSttStop,
+    voiceTtsPreview: mocks.voiceTtsPreview,
+    voiceTtsPlay: mocks.voiceTtsPlay,
+    voiceTtsStop: mocks.voiceTtsStop,
+    updateVoiceSettings: mocks.updateVoiceSettings,
     onChatEvent: async (cb: (ev: ChatStreamEvent) => void) => {
       mocks.chatHandler = cb;
       return () => {
@@ -58,6 +72,15 @@ describe("Tim Personal Assistant Desktop UI", () => {
       read_only_mode: true,
       actions_enabled: false,
       kill_switch: false
+    });
+    mocks.getVoiceStatus.mockResolvedValue({
+      service_id: "voice",
+      status: "healthy",
+      stt_engine: "faster-whisper",
+      tts_engine: "piper",
+      recording: false,
+      muted: false,
+      tts_consent: false
     });
     mocks.getStatus.mockResolvedValue({
       version: "0.1.0",
@@ -242,5 +265,58 @@ describe("Tim Personal Assistant Desktop UI", () => {
         killSwitch: true
       });
     });
+  });
+
+  it("supports STT draft population and Stage 05 TTS preview-first controls", async () => {
+    mocks.voiceSttStart.mockResolvedValue({ recording: true });
+    mocks.voiceSttStop.mockResolvedValue({
+      status: "ok",
+      text: "Check homelab metrics",
+      speech_detected: true,
+      untrusted_data: true
+    });
+    mocks.voiceTtsPreview.mockResolvedValue({
+      preview_id: "tts_123",
+      text: "Hello from assistant",
+      char_count: 21,
+      engine: "piper",
+      status: "preview_ready",
+      playback_allowed: false,
+      consent_required: true
+    });
+    mocks.voiceTtsPlay.mockResolvedValue({ played: true, status: "played" });
+    mocks.voiceTtsStop.mockResolvedValue({ stopped: true, muted: false });
+
+    mocks.sendChatMessage.mockImplementation(async ({ requestId }: { requestId: string }) => {
+      mocks.chatHandler?.({
+        request_id: requestId,
+        type: "text_delta",
+        text: "Hello from assistant"
+      });
+      mocks.chatHandler?.({ request_id: requestId, type: "done" });
+    });
+
+    render(<App />);
+    const micBtn = await screen.findByTestId("voice-mic-btn");
+    fireEvent.click(micBtn);
+    await waitFor(() => expect(mocks.voiceSttStart).toHaveBeenCalled());
+    fireEvent.click(screen.getByTestId("voice-mic-btn"));
+    await waitFor(() => {
+      expect(screen.getByLabelText("Message input")).toHaveValue("Check homelab metrics");
+    });
+    expect(mocks.sendChatMessage).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect(screen.getByText("Hello from assistant")).toBeInTheDocument());
+
+    fireEvent.click(screen.getByRole("button", { name: "Preview Speech" }));
+    await waitFor(() => expect(screen.getByTestId("tts-preview-card")).toBeInTheDocument());
+    expect(mocks.voiceTtsPlay).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("tts-play-btn"));
+    await waitFor(() => expect(mocks.voiceTtsPlay).toHaveBeenCalledWith("tts_123", true));
+
+    fireEvent.click(screen.getByTestId("voice-stop-btn"));
+    await waitFor(() => expect(mocks.voiceTtsStop).toHaveBeenCalledWith(false));
   });
 });

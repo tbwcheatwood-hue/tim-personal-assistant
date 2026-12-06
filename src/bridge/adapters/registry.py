@@ -131,4 +131,17 @@ def create_default_registry(*, disabled: set[str] | None = None) -> AdapterRegis
             )
         except ModuleNotFoundError:
             pass
+    if "voice" not in disabled_ids:
+        try:
+            mod = importlib.import_module("bridge.adapters.voice")
+            registry.register(
+                AdapterEntry(
+                    service_id="voice",
+                    metadata=dict(mod.ADAPTER_METADATA),
+                    factory=mod.VoiceAdapter,
+                    tool_names=("voice_capabilities", "voice_tts_preview"),
+                )
+            )
+        except ModuleNotFoundError:
+            pass
     return registry

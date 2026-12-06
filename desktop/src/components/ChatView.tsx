@@ -1,5 +1,11 @@
-import React, { useState } from "react";
-import type { ChatMessage, ModelsResponse, ProviderId } from "../types";
+import React, { useEffect, useState } from "react";
+import type {
+  ChatMessage,
+  ModelsResponse,
+  ProviderId,
+  VoiceStatus,
+  VoiceTTSPreview
+} from "../types";
 
 interface ChatViewProps {
   models: ModelsResponse | null;
@@ -7,10 +13,20 @@ interface ChatViewProps {
   model: string;
   messages: ChatMessage[];
   streaming: boolean;
+  voiceStatus: VoiceStatus | null;
+  recording: boolean;
+  ttsPreview: VoiceTTSPreview | null;
   onSelectModel: (provider: ProviderId, model: string) => void;
   onRefreshModels: () => void;
   onSend: (text: string) => void;
   onNewSession: () => void;
+  onToggleMic: (autoSubmit: boolean) => Promise<string | null>;
+  onPreviewSpeech: (text: string) => void;
+  onPlayPreview: (previewId: string) => void;
+  onDismissPreview: () => void;
+  onStopPlayback: () => void;
+  onToggleMute: () => void;
+  onToggleTtsConsent: () => void;
 }
 
 export const ChatView: React.FC<ChatViewProps> = ({
@@ -19,14 +35,43 @@ export const ChatView: React.FC<ChatViewProps> = ({
   model,
   messages,
   streaming,
+  voiceStatus,
+  recording,
+  ttsPreview,
   onSelectModel,
   onRefreshModels,
   onSend,
-  onNewSession
+  onNewSession,
+  onToggleMic,
+  onPreviewSpeech,
+  onPlayPreview,
+  onDismissPreview,
+  onStopPlayback,
+  onToggleMute,
+  onToggleTtsConsent
 }) => {
   const [draft, setDraft] = useState("");
+  const [autoSubmitVoice, setAutoSubmitVoice] = useState(false);
 
   const selectedValue = `${provider}::${model}`;
+
+  const handleMicClick = async () => {
+    const transcript = await onToggleMic(autoSubmitVoice);
+    if (transcript && !autoSubmitVoice) {
+      setDraft((prev) => (prev.trim() ? `${prev.trim()} ${transcript}` : transcript));
+    }
+  };
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "m" && !streaming) {
+        e.preventDefault();
+        void handleMicClick();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  });
 
   const handleModelChange = (e: React.ChangeEvent<HTMLSelectElement>) => {
     const [nextProvider, ...rest] = e.target.value.split("::");
@@ -99,17 +144,82 @@ export const ChatView: React.FC<ChatViewProps> = ({
         <div className="safety-right">
           <button
             type="button"
-            className="btn"
-            disabled
-            title="Local STT/TTS pipeline scheduled for Phase 4"
+            className={recording ? "btn btn-kill-active" : "btn"}
+            onClick={() => void handleMicClick()}
+            disabled={streaming}
+            title="Push-to-talk / Toggle Mic (Ctrl+Shift+M)"
+            data-testid="voice-mic-btn"
           >
-            Voice (Phase 4)
+            {recording ? "Stop & Transcribe" : "Mic (STT)"}
+          </button>
+          <label className="muted-note">
+            <input
+              type="checkbox"
+              checked={autoSubmitVoice}
+              onChange={(e) => setAutoSubmitVoice(e.target.checked)}
+              data-testid="voice-autosubmit-toggle"
+            />{" "}
+            Auto-submit voice
+          </label>
+          <label className="muted-note">
+            <input
+              type="checkbox"
+              checked={Boolean(voiceStatus?.tts_consent)}
+              onChange={onToggleTtsConsent}
+              data-testid="voice-consent-toggle"
+            />{" "}
+            TTS consent
+          </label>
+          <button
+            type="button"
+            className="btn"
+            onClick={onToggleMute}
+            data-testid="voice-mute-btn"
+          >
+            {voiceStatus?.muted ? "Unmute" : "Mute"}
+          </button>
+          <button
+            type="button"
+            className="btn btn-danger"
+            onClick={onStopPlayback}
+            data-testid="voice-stop-btn"
+          >
+            Stop Audio
           </button>
           <button type="button" className="btn" onClick={onNewSession} disabled={streaming}>
             New Session
           </button>
         </div>
       </div>
+
+      {ttsPreview ? (
+        <div className="card" data-testid="tts-preview-card">
+          <div className="chat-toolbar">
+            <div>
+              <strong>TTS Preview</strong>{" "}
+              <span className="badge badge-neutral">{ttsPreview.engine}</span>{" "}
+              <span className="muted-note">
+                ({ttsPreview.char_count} chars — review text before playback)
+              </span>
+            </div>
+            <div className="safety-right">
+              <button
+                type="button"
+                className="btn btn-success"
+                disabled={Boolean(voiceStatus?.muted)}
+                onClick={() => onPlayPreview(ttsPreview.preview_id)}
+                data-testid="tts-play-btn"
+              >
+                Play Audio (Consent)
+              </button>
+              <button type="button" className="btn" onClick={onDismissPreview}>
+                Dismiss
+              </button>
+            </div>
+          </div>
+          <pre className="code-block">{ttsPreview.text}</pre>
+        </div>
+      ) : null}
 
       <div className="chat-messages" data-testid="chat-timeline">
         {messages.length === 0 ? (
@@ -150,6 +260,18 @@ export const ChatView: React.FC<ChatViewProps> = ({
               ))}
 
               {msg.content ? <div className="msg-text">{msg.content}</div> : null}
+              {msg.role === "assistant" && msg.content && !msg.streaming ? (
+                <div className="action-row">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => onPreviewSpeech(msg.content)}
+                    data-testid={`preview-speech-${msg.id}`}
+                  >
+                    Preview Speech
+                  </button>
+                </div>
+              ) : null}
               {msg.error ? <div className="error-banner">{msg.error}</div> : null}
             </article>
           ))

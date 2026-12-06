@@ -74,6 +74,21 @@ def build_tool_permissions(
                 },
             ]
         )
+    if registry.has("voice"):
+        perms.extend(
+            [
+                {
+                    "tool": "voice_capabilities",
+                    "scope": "read-only:voice",
+                    "enabled": True,
+                },
+                {
+                    "tool": "voice_tts_preview",
+                    "scope": "read-only:voice:preview-only",
+                    "enabled": True,
+                },
+            ]
+        )
     perms.extend(
         [
             {"tool": "memory_search", "scope": "read-only:namespace", "enabled": True},

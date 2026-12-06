@@ -159,3 +159,84 @@ pub async fn update_safety_state(
 pub async fn restart_bridge(bridge: State<'_, Arc<BridgeManager>>) -> Result<(), String> {
     bridge.manual_restart().await
 }
+
+#[tauri::command]
+pub async fn get_voice_status(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge.request_json(Method::GET, "/api/voice/status", None).await
+}
+
+#[tauri::command]
+pub async fn voice_stt_start(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge
+        .request_json(Method::POST, "/api/voice/stt/start", Some(json!({})))
+        .await
+}
+
+#[tauri::command]
+pub async fn voice_stt_stop(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge
+        .request_json(Method::POST, "/api/voice/stt/stop", Some(json!({})))
+        .await
+}
+
+#[tauri::command]
+pub async fn voice_tts_preview(
+    bridge: State<'_, Arc<BridgeManager>>,
+    text: String,
+) -> Result<Value, String> {
+    bridge
+        .request_json(
+            Method::POST,
+            "/api/voice/tts/preview",
+            Some(json!({ "text": text })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn voice_tts_play(
+    bridge: State<'_, Arc<BridgeManager>>,
+    preview_id: String,
+    consent_granted: bool,
+) -> Result<Value, String> {
+    let safe_id = validate_safe_id(&preview_id)?;
+    bridge
+        .request_json(
+            Method::POST,
+            "/api/voice/tts/play",
+            Some(json!({ "preview_id": safe_id, "consent_granted": consent_granted })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn voice_tts_stop(
+    bridge: State<'_, Arc<BridgeManager>>,
+    mute: Option<bool>,
+) -> Result<Value, String> {
+    bridge
+        .request_json(
+            Method::POST,
+            "/api/voice/tts/stop",
+            Some(json!({ "mute": mute.unwrap_or(false) })),
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn update_voice_settings(
+    bridge: State<'_, Arc<BridgeManager>>,
+    muted: Option<bool>,
+    tts_consent: Option<bool>,
+) -> Result<Value, String> {
+    let mut body = serde_json::Map::new();
+    if let Some(m) = muted {
+        body.insert("muted".to_string(), Value::Bool(m));
+    }
+    if let Some(c) = tts_consent {
+        body.insert("tts_consent".to_string(), Value::Bool(c));
+    }
+    bridge
+        .request_json(Method::POST, "/api/voice/settings", Some(Value::Object(body)))
+        .await
+}

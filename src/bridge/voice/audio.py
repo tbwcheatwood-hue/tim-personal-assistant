@@ -1,0 +1,387 @@
+"""Cross-platform audio capture, RMS VAD, WAV framing, and cancellable playback."""
+
+from __future__ import annotations
+
+import array
+import asyncio
+import importlib
+import io
+import logging
+import math
+import os
+import shutil
+import wave
+from typing import Any
+
+from bridge.policy import PolicyViolationError
+
+_LOG = logging.getLogger(__name__)
+SAMPLE_RATE = 16000
+SAMPLE_WIDTH_BYTES = 2
+MAX_AUDIO_BYTES = 5 * 1024 * 1024
+
+
+def _load_sounddevice() -> Any | None:
+    try:
+        import sounddevice as sd  # type: ignore[import-not-found]
+
+        return sd
+    except (ImportError, OSError):
+        return None
+
+
+def detect_capture_backend() -> str:
+    """Return available audio input backend without crashing when PortAudio is absent."""
+    sd = _load_sounddevice()
+    if sd is not None:
+        try:
+            devices = sd.query_devices()
+            if any(int(d.get("max_input_channels", 0)) > 0 for d in devices):
+                return "sounddevice"
+        except (OSError, RuntimeError, ValueError) as exc:
+            _LOG.debug("sounddevice input detection failed: %s", exc)
+    if shutil.which("pw-record"):
+        return "pipewire"
+    if shutil.which("arecord"):
+        return "alsa"
+    return "unavailable"
+
+
+def detect_playback_backend() -> str:
+    """Return available audio output backend across Linux (PipeWire/ALSA) and Windows."""
+    sd = _load_sounddevice()
+    if sd is not None:
+        try:
+            devices = sd.query_devices()
+            if any(int(d.get("max_output_channels", 0)) > 0 for d in devices):
+                return "sounddevice"
+        except (OSError, RuntimeError, ValueError) as exc:
+            _LOG.debug("sounddevice output detection failed: %s", exc)
+    if shutil.which("pw-play"):
+        return "pipewire"
+    if shutil.which("aplay"):
+        return "alsa"
+    if os.name == "nt":
+        return "winsound"
+    return "unavailable"
+
+
+def compute_rms_16bit(pcm_bytes: bytes) -> float:
+    """Compute normalized [0.0, 1.0] RMS energy of little-endian 16-bit signed mono PCM."""
+    usable = len(pcm_bytes) - (len(pcm_bytes) % SAMPLE_WIDTH_BYTES)
+    if usable <= 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm_bytes[:usable])
+    if not samples:
+        return 0.0
+    sq_sum = sum(float(s) * float(s) for s in samples)
+    return math.sqrt(sq_sum / len(samples)) / 32768.0
+
+
+def trim_silence_vad(
+    pcm_bytes: bytes,
+    *,
+    sample_rate: int = SAMPLE_RATE,
+    frame_ms: int = 30,
+    rms_threshold: float = 0.015,
+    padding_ms: int = 180,
+) -> tuple[bytes, bool]:
+    """Trim leading and trailing silence using frame-level RMS VAD."""
+    frame_samples = max(1, (sample_rate * frame_ms) // 1000)
+    frame_bytes = frame_samples * SAMPLE_WIDTH_BYTES
+    usable = len(pcm_bytes) - (len(pcm_bytes) % SAMPLE_WIDTH_BYTES)
+    if usable < frame_bytes:
+        rms = compute_rms_16bit(pcm_bytes)
+        return (pcm_bytes[:usable], rms >= rms_threshold)
+
+    active_indices: list[int] = []
+    num_frames = usable // frame_bytes
+    for idx in range(num_frames):
+        chunk = pcm_bytes[idx * frame_bytes : (idx + 1) * frame_bytes]
+        if compute_rms_16bit(chunk) >= rms_threshold:
+            active_indices.append(idx)
+
+    if not active_indices:
+        return b"", False
+
+    pad_frames = max(0, padding_ms // frame_ms)
+    start_frame = max(0, active_indices[0] - pad_frames)
+    end_frame = min(num_frames, active_indices[-1] + pad_frames + 1)
+    return pcm_bytes[start_frame * frame_bytes : end_frame * frame_bytes], True
+
+
+def pcm_to_wav_bytes(pcm_bytes: bytes, *, sample_rate: int = SAMPLE_RATE) -> bytes:
+    """Wrap raw 16-bit mono PCM bytes into an in-memory RIFF WAV container."""
+    usable = len(pcm_bytes) - (len(pcm_bytes) % SAMPLE_WIDTH_BYTES)
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(SAMPLE_WIDTH_BYTES)
+        wf.setframerate(sample_rate)
+        wf.writeframes(pcm_bytes[:usable])
+    return buf.getvalue()
+
+
+class AudioRecorder:
+    """Single-session bounded audio recorder with silence VAD auto-stop."""
+
+    def __init__(self, *, max_seconds: int = 30, sample_rate: int = SAMPLE_RATE) -> None:
+        self._max_seconds = max(3, min(int(max_seconds), 30))
+        self._sample_rate = sample_rate
+        self._lock = asyncio.Lock()
+        self._active = False
+        self._backend = "unavailable"
+        self._chunks: list[bytes] = []
+        self._proc: asyncio.subprocess.Process | None = None
+        self._sd_stream: Any = None
+        self._reader_task: asyncio.Task[None] | None = None
+
+    @property
+    def is_recording(self) -> bool:
+        return self._active
+
+    async def start(self) -> dict[str, Any]:
+        """Start capturing mono 16 kHz s16le audio from the local microphone."""
+        async with self._lock:
+            if self._active:
+                raise PolicyViolationError("Voice recording is already active")
+            backend = detect_capture_backend()
+            if backend == "unavailable":
+                raise PolicyViolationError(
+                    "No audio capture backend available (sounddevice/pw-record/arecord missing)"
+                )
+            self._chunks = []
+            self._backend = backend
+            self._active = True
+
+            if backend == "sounddevice":
+                sd = _load_sounddevice()
+                if sd is None:
+                    self._active = False
+                    raise PolicyViolationError("sounddevice unavailable")
+
+                def _callback(indata: Any, _frames: int, _time: Any, _status: Any) -> None:
+                    if not self._active:
+                        return
+                    raw = bytes(indata)
+                    if sum(len(c) for c in self._chunks) + len(raw) <= MAX_AUDIO_BYTES:
+                        self._chunks.append(raw)
+
+                stream = sd.RawInputStream(
+                    samplerate=self._sample_rate,
+                    channels=1,
+                    dtype="int16",
+                    callback=_callback,
+                )
+                stream.start()
+                self._sd_stream = stream
+            else:
+                if backend == "pipewire":
+                    pw = shutil.which("pw-record") or "pw-record"
+                    argv = [
+                        pw,
+                        "--rate",
+                        str(self._sample_rate),
+                        "--channels",
+                        "1",
+                        "--format",
+                        "s16",
+                        "-",
+                    ]
+                else:
+                    ar = shutil.which("arecord") or "arecord"
+                    argv = [
+                        ar,
+                        "-q",
+                        "-t",
+                        "raw",
+                        "-f",
+                        "S16_LE",
+                        "-r",
+                        str(self._sample_rate),
+                        "-c",
+                        "1",
+                        "-",
+                    ]
+                self._proc = await asyncio.create_subprocess_exec(
+                    *argv,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self._reader_task = asyncio.create_task(self._read_process_stdout())
+
+            return {
+                "recording": True,
+                "backend": backend,
+                "sample_rate": self._sample_rate,
+                "max_seconds": self._max_seconds,
+            }
+
+    async def _read_process_stdout(self) -> None:
+        proc = self._proc
+        if proc is None or proc.stdout is None:
+            return
+        max_bytes = min(MAX_AUDIO_BYTES, self._max_seconds * self._sample_rate * SAMPLE_WIDTH_BYTES)
+        total = 0
+        speech_seen = False
+        silent_bytes = 0
+        silence_limit_bytes = int(1.5 * self._sample_rate * SAMPLE_WIDTH_BYTES)
+        try:
+            while self._active and total < max_bytes:
+                chunk = await proc.stdout.read(3200)
+                if not chunk:
+                    break
+                self._chunks.append(chunk)
+                total += len(chunk)
+                rms = compute_rms_16bit(chunk)
+                if rms >= 0.015:
+                    speech_seen = True
+                    silent_bytes = 0
+                elif speech_seen:
+                    silent_bytes += len(chunk)
+                    if silent_bytes >= silence_limit_bytes:
+                        break
+        except asyncio.CancelledError:
+            pass
+
+    async def stop(self) -> bytes:
+        """Stop capture and return raw 16-bit mono PCM bytes."""
+        async with self._lock:
+            if not self._active:
+                raise PolicyViolationError("No active voice recording to stop")
+            self._active = False
+            if self._sd_stream is not None:
+                try:
+                    self._sd_stream.stop()
+                    self._sd_stream.close()
+                finally:
+                    self._sd_stream = None
+            if self._proc is not None:
+                if self._proc.returncode is None:
+                    self._proc.terminate()
+                    try:
+                        await asyncio.wait_for(self._proc.wait(), timeout=1.5)
+                    except TimeoutError:
+                        self._proc.kill()
+                        await self._proc.wait()
+                self._proc = None
+            if self._reader_task is not None:
+                if not self._reader_task.done():
+                    self._reader_task.cancel()
+                    try:
+                        await self._reader_task
+                    except asyncio.CancelledError:
+                        pass
+                self._reader_task = None
+            return b"".join(self._chunks)
+
+
+class AudioPlayer:
+    """Cancellable cross-platform WAV playback controller."""
+
+    def __init__(self) -> None:
+        self._lock = asyncio.Lock()
+        self._proc: asyncio.subprocess.Process | None = None
+        self._playing = False
+
+    @property
+    def is_playing(self) -> bool:
+        return self._playing
+
+    async def play_wav(self, wav_bytes: bytes) -> dict[str, Any]:
+        """Play WAV bytes using available backend and allow instant cancellation."""
+        backend = detect_playback_backend()
+        if backend == "unavailable":
+            return {"played": False, "backend": "unavailable", "error": "No audio output backend"}
+
+        async with self._lock:
+            await self._stop_locked()
+            self._playing = True
+
+            if backend == "sounddevice":
+                sd = _load_sounddevice()
+                if sd is None:
+                    self._playing = False
+                    return {"played": False, "backend": "unavailable", "error": "sounddevice error"}
+                try:
+                    import numpy as np
+
+                    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                        rate = wf.getframerate()
+                        frames = wf.readframes(wf.getnframes())
+                        arr = np.frombuffer(frames, dtype=np.int16)
+
+                    def _play() -> None:
+                        sd.play(arr, samplerate=rate)
+                        sd.wait()
+
+                    await asyncio.to_thread(_play)
+                    return {"played": True, "backend": "sounddevice", "error": None}
+                finally:
+                    self._playing = False
+
+            if backend == "winsound" and os.name == "nt":
+                winsound: Any = importlib.import_module("winsound")
+
+                try:
+                    await asyncio.to_thread(
+                        winsound.PlaySound, wav_bytes, winsound.SND_MEMORY
+                    )
+                    return {"played": True, "backend": "winsound", "error": None}
+                finally:
+                    self._playing = False
+
+            bin_name = "pw-play" if backend == "pipewire" else "aplay"
+            exe = shutil.which(bin_name)
+            if not exe:
+                self._playing = False
+                return {"played": False, "backend": "unavailable", "error": f"{bin_name} missing"}
+            argv = [exe, "-"] if backend == "pipewire" else [exe, "-q", "-"]
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            self._proc = proc
+            try:
+                await asyncio.wait_for(proc.communicate(input=wav_bytes), timeout=60.0)
+                err_msg = None if proc.returncode == 0 else f"{bin_name} exited {proc.returncode}"
+                return {
+                    "played": proc.returncode == 0,
+                    "backend": backend,
+                    "error": err_msg,
+                }
+            except TimeoutError:
+                await self._stop_locked()
+                return {"played": False, "backend": backend, "error": "Audio playback timed out"}
+            finally:
+                self._proc = None
+                self._playing = False
+
+    async def _stop_locked(self) -> bool:
+        stopped = False
+        sd = _load_sounddevice()
+        if sd is not None:
+            try:
+                sd.stop()
+                stopped = True
+            except (OSError, RuntimeError, ValueError) as exc:
+                _LOG.debug("sounddevice stop failed: %s", exc)
+        if self._proc is not None and self._proc.returncode is None:
+            self._proc.terminate()
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+            except TimeoutError:
+                self._proc.kill()
+                await self._proc.wait()
+            stopped = True
+        self._proc = None
+        self._playing = False
+        return stopped
+
+    async def stop(self) -> bool:
+        """Immediately halt any active audio playback."""
+        async with self._lock:
+            return await self._stop_locked()
