@@ -195,6 +195,22 @@ _RAW_TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "kayock_voice_status",
+        "description": (
+            "Return read-only health, engine capabilities (Piper/Kokoro/RVC), and latency "
+            "from the local Kayock Voice server."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
+        "name": "kayock_voice_list_voices",
+        "description": (
+            "List categorized Piper, Special/RVC, Profile, and Kokoro voices installed on "
+            "Kayock Voice (read-only)."
+        ),
+        "parameters": {"type": "object", "properties": {}, "required": []},
+    },
+    {
         "name": "memory_search",
         "description": (
             "Search approved shared memory records within one project namespace "
@@ -566,6 +582,20 @@ class BridgeToolExecutor:
                 else:
                     adapter = self._registry.create_adapter("voice", config)
                     result = await adapter.tts_preview(str(args.get("text", "")))
+            elif name in {"kayock_voice_status", "kayock_voice_list_voices"}:
+                if not self._registry.has("kayock-voice"):
+                    result = {
+                        "service_id": "kayock-voice",
+                        "status": "rejected",
+                        "error": "Kayock Voice adapter is not registered",
+                    }
+                else:
+                    adapter = self._registry.create_adapter("kayock-voice", config)
+                    result = await (
+                        adapter.check_health()
+                        if name == "kayock_voice_status"
+                        else adapter.list_voices()
+                    )
             elif name == "memory_search":
                 raw_limit = args.get("limit", 10)
                 if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):

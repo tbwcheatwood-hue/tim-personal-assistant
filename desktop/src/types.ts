@@ -163,6 +163,69 @@ export interface BridgeLifecycleEvent {
   restarts: number;
 }
 
+export type KayockVoiceMode = "openai_adapter" | "native";
+
+export interface KayockVoiceEntry {
+  id: string;
+  name: string;
+  engine: string;
+  category: "piper" | "special_rvc" | "profiles" | "kokoro";
+  lang: string;
+  is_rvc: boolean;
+}
+
+export interface KayockRvcDiagnostics {
+  rvc_cuda_graph_disabled: boolean;
+  rvc_memory_safe_dropin_path: string;
+  rvc_memory_safe_dropin_exists: boolean;
+  voice_config_path: string;
+  voice_config_exists: boolean;
+  special_voices_path: string;
+  special_voices_exists: boolean;
+  setting_enabled?: boolean;
+}
+
+export interface KayockVoiceStatus {
+  service_id: string;
+  status: string;
+  mode: KayockVoiceMode | string;
+  source: string;
+  observed_at: string;
+  latency_ms: number;
+  simulated?: boolean;
+  untrusted_data?: boolean;
+  engines: {
+    kokoro: boolean;
+    piper: boolean;
+    rvc: boolean;
+  };
+  kokoro_voice_count: number;
+  profiles_count: number;
+  special_voices_count: number;
+  rvc_memory_safe?: KayockRvcDiagnostics;
+  error: string | null;
+}
+
+export interface KayockVoicesResponse {
+  service_id: string;
+  status: string;
+  mode: KayockVoiceMode | string;
+  source: string;
+  observed_at: string;
+  latency_ms: number;
+  simulated?: boolean;
+  voices: KayockVoiceEntry[];
+  categories: {
+    piper: KayockVoiceEntry[];
+    special_rvc: KayockVoiceEntry[];
+    profiles: KayockVoiceEntry[];
+    kokoro: KayockVoiceEntry[];
+  };
+  total_count: number;
+  truncated: boolean;
+  error: string | null;
+}
+
 export interface VoiceStatus {
   service_id: string;
   status: string;
@@ -224,8 +287,17 @@ export interface UserSettings {
   voice_input_device: string | null;
   whisper_model: string;
   stt_hotkey: string;
-  tts_engine: "auto" | "piper" | "spd-say";
+  tts_engine: "auto" | "kayock-voice" | "piper" | "spd-say";
   require_tts_preview: boolean;
+  kayock_voice_enabled?: boolean;
+  kayock_voice_mode?: KayockVoiceMode;
+  kayock_voice_base_url?: string;
+  kayock_voice_default_voice?: string;
+  kayock_voice_speed?: number;
+  kayock_voice_volume?: number;
+  kayock_voice_output_device?: string | null;
+  kayock_voice_auto_speak?: boolean;
+  kayock_voice_rvc_memory_safe?: boolean;
   theme: "dark-high-contrast" | "dark-slate";
   font_scale: "normal" | "large";
   launch_on_startup: boolean;
@@ -277,6 +349,8 @@ export interface VoiceInputDevice {
   channels: number;
   is_default: boolean;
 }
+
+export type VoiceOutputDevice = VoiceInputDevice;
 
 export interface ShortcutStatus {
   platform: string;

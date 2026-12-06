@@ -67,6 +67,8 @@ async def test_live_mcp_stdio_and_lm_studio_cross_check(tmp_path: Path) -> None:
                 "daily_briefing",
                 "voice_capabilities",
                 "voice_tts_preview",
+                "kayock_voice_status",
+                "kayock_voice_list_voices",
                 "memory_search",
                 "memory_get",
                 "memory_propose",

@@ -11,6 +11,7 @@ import type {
   VoiceInputDevice
 } from "../types";
 import { chatStore } from "./chatStore";
+import { kayockVoiceStore } from "./kayockVoiceStore";
 import { telemetryStore } from "./telemetryStore";
 
 export interface SettingsStoreState {
@@ -73,6 +74,9 @@ export const settingsStore = {
         allowlist: allowRes ?? state.allowlist,
         voiceDevices: devRes ? devRes.devices : state.voiceDevices
       });
+      if (devRes?.output_devices) {
+        kayockVoiceStore.setOutputDevices(devRes.output_devices);
+      }
       chatStore.selectModel(cfgRes.settings.default_provider, cfgRes.settings.default_gemini_model);
     } catch {
       // Optional initial settings check.
@@ -82,7 +86,11 @@ export const settingsStore = {
   async saveSettings(patch: Partial<UserSettings>): Promise<void> {
     const updated = await bridgeApi.updateSettings(patch);
     updateState({ settingsData: updated });
-    await Promise.all([telemetryStore.refreshStatus(), chatStore.refreshModels()]);
+    await Promise.all([
+      telemetryStore.refreshStatus(),
+      chatStore.refreshModels(),
+      kayockVoiceStore.refreshAll()
+    ]);
   },
 
   async saveApiKey(
@@ -119,6 +127,9 @@ export const settingsStore = {
   async refreshVoiceDevices(): Promise<void> {
     const res = await bridgeApi.getVoiceDevices();
     updateState({ voiceDevices: res.devices });
+    if (res.output_devices) {
+      kayockVoiceStore.setOutputDevices(res.output_devices);
+    }
   },
 
   async checkShortcutStatus(): Promise<ShortcutStatus> {

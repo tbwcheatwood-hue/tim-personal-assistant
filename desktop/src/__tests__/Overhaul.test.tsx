@@ -7,6 +7,7 @@ import { MessageList } from "../components/MessageList";
 import { TelemetryHeader } from "../components/TelemetryHeader";
 import { approvalStore } from "../stores/approvalStore";
 import { chatStore } from "../stores/chatStore";
+import { kayockVoiceStore } from "../stores/kayockVoiceStore";
 import {
   DEFAULT_INSPECTOR_WIDTH,
   DEFAULT_RAIL_WIDTH,
@@ -45,6 +46,10 @@ const mocks = vi.hoisted(() => ({
   getHomelabAllowlist: vi.fn(),
   saveHomelabAllowlist: vi.fn(),
   getVoiceDevices: vi.fn(),
+  getKayockVoiceStatus: vi.fn(),
+  listKayockVoices: vi.fn(),
+  testKayockVoiceConnection: vi.fn(),
+  kayockVoicePreviewSpeak: vi.fn(),
   checkShortcutStatus: vi.fn(),
   createDesktopShortcut: vi.fn(),
   setLaunchOnStartup: vi.fn()
@@ -112,6 +117,7 @@ describe("UI & UX Overhaul Requirements", () => {
     chatStore.reset();
     approvalStore.reset();
     settingsStore.reset();
+    kayockVoiceStore.reset();
 
     mocks.getSafetyState.mockResolvedValue({
       read_only_mode: true,
@@ -218,7 +224,100 @@ describe("UI & UX Overhaul Requirements", () => {
       nodes: {},
       maintenance_scripts_count: 0
     });
-    mocks.getVoiceDevices.mockResolvedValue({ devices: [], selected: null });
+    mocks.getVoiceDevices.mockResolvedValue({
+      devices: [],
+      selected: null,
+      output_devices: [],
+      selected_output: null
+    });
+    mocks.getKayockVoiceStatus.mockResolvedValue({
+      service_id: "kayock-voice",
+      status: "healthy",
+      mode: "openai_adapter",
+      source: "http://127.0.0.1:8768/health",
+      observed_at: "2026-12-06T01:40:00Z",
+      latency_ms: 4.1,
+      engines: { kokoro: true, piper: true, rvc: true },
+      kokoro_voice_count: 54,
+      profiles_count: 7,
+      special_voices_count: 2,
+      rvc_memory_safe: {
+        rvc_cuda_graph_disabled: true,
+        rvc_memory_safe_dropin_path: "/etc/systemd/system/kayock-voice.service.d/rvc-memory-safe.conf",
+        rvc_memory_safe_dropin_exists: true,
+        voice_config_path: "/opt/kayock-voice/kokoro/voice-config.json",
+        voice_config_exists: true,
+        special_voices_path: "/opt/kayock-voice/special-voices/special-voices.json",
+        special_voices_exists: false
+      },
+      error: null
+    });
+    mocks.listKayockVoices.mockResolvedValue({
+      service_id: "kayock-voice",
+      status: "healthy",
+      mode: "openai_adapter",
+      source: "http://127.0.0.1:8768/v1/voices",
+      observed_at: "2026-12-06T01:40:00Z",
+      latency_ms: 5.0,
+      voices: [
+        {
+          id: "picard",
+          name: "Captain Picard",
+          engine: "piper",
+          category: "piper",
+          lang: "en-US",
+          is_rvc: false
+        },
+        {
+          id: "batman",
+          name: "Batman",
+          engine: "rvc",
+          category: "special_rvc",
+          lang: "en-US",
+          is_rvc: true
+        }
+      ],
+      categories: {
+        piper: [
+          {
+            id: "picard",
+            name: "Captain Picard",
+            engine: "piper",
+            category: "piper",
+            lang: "en-US",
+            is_rvc: false
+          }
+        ],
+        special_rvc: [
+          {
+            id: "batman",
+            name: "Batman",
+            engine: "rvc",
+            category: "special_rvc",
+            lang: "en-US",
+            is_rvc: true
+          }
+        ],
+        profiles: [],
+        kokoro: []
+      },
+      total_count: 2,
+      truncated: false,
+      error: null
+    });
+    mocks.testKayockVoiceConnection.mockResolvedValue({
+      service_id: "kayock-voice",
+      status: "healthy",
+      mode: "native",
+      source: "https://127.0.0.1:8766/health",
+      observed_at: "2026-12-06T01:40:01Z",
+      latency_ms: 3.3,
+      engines: { kokoro: true, piper: true, rvc: false },
+      kokoro_voice_count: 54,
+      profiles_count: 7,
+      special_voices_count: 0,
+      error: null
+    });
     mocks.checkShortcutStatus.mockResolvedValue({
       platform: "linux",
       app_menu_path: "/tmp/app.desktop",
@@ -454,5 +553,115 @@ describe("UI & UX Overhaul Requirements", () => {
     fireEvent.click(jumpPill);
     expect(scroller.scrollTop).toBe(1000);
     await waitFor(() => expect(screen.queryByTestId("jump-to-latest-btn")).not.toBeInTheDocument());
+  });
+
+  it("exposes Kayock Voice options menu from VoiceBar, Settings, and Command Palette with offline Retry", async () => {
+    const offlineStatus = {
+      service_id: "kayock-voice",
+      status: "unreachable",
+      mode: "openai_adapter",
+      source: "http://127.0.0.1:8768/health",
+      observed_at: "2026-12-06T01:40:00Z",
+      latency_ms: 0,
+      engines: { kokoro: false, piper: false, rvc: false },
+      kokoro_voice_count: 0,
+      profiles_count: 0,
+      special_voices_count: 0,
+      error: "Connection refused"
+    };
+    mocks.getKayockVoiceStatus
+      .mockResolvedValueOnce(offlineStatus)
+      .mockResolvedValueOnce(offlineStatus);
+    mocks.updateSettings.mockResolvedValue({
+      settings: {
+        default_provider: "gemini",
+        default_gemini_model: "gemini-4-hydrogen",
+        lm_studio_base_url: "http://127.0.0.1:1234",
+        temu_borg_base_url: "http://127.0.0.1:8080",
+        disabled_adapters: [],
+        approval_ttl_seconds: 120,
+        audit_retention_days: 30,
+        audit_max_events: 200,
+        voice_input_device: null,
+        whisper_model: "base.en",
+        stt_hotkey: "Ctrl+Shift+M",
+        tts_engine: "kayock-voice",
+        require_tts_preview: true,
+        kayock_voice_enabled: true,
+        kayock_voice_mode: "native",
+        kayock_voice_base_url: "https://127.0.0.1:8766",
+        kayock_voice_default_voice: "batman",
+        kayock_voice_speed: 1.0,
+        kayock_voice_volume: 1.0,
+        kayock_voice_output_device: null,
+        kayock_voice_auto_speak: false,
+        kayock_voice_rvc_memory_safe: true,
+        theme: "dark-high-contrast",
+        font_scale: "normal",
+        launch_on_startup: false
+      },
+      safety: { read_only_mode: true, actions_enabled: false, kill_switch: false },
+      secrets: {
+        gemini: { configured: true, source: "keyring", masked_hint: "...1234" },
+        temu_borg: { configured: false, source: "none", masked_hint: null }
+      },
+      available_adapters: [
+        "lm-studio",
+        "temu-borg",
+        "homelab",
+        "calendar-tasks",
+        "voice",
+        "kayock-voice"
+      ]
+    });
+
+    render(<App />);
+    const gearBtn = await screen.findByTestId("voice-kayock-settings-btn");
+    fireEvent.click(gearBtn);
+
+    const kvMenu = await screen.findByTestId("kayock-voice-menu");
+    expect(kvMenu).toBeInTheDocument();
+    expect(await screen.findByTestId("kayock-unavailable-banner")).toHaveTextContent("Connection refused");
+
+    fireEvent.click(screen.getByTestId("kayock-retry-btn"));
+    await waitFor(() =>
+      expect(screen.getByTestId("kayock-status-pill")).toHaveTextContent("LIVE")
+    );
+
+    const voiceSelect = screen.getByTestId("kayock-voice-select");
+    expect(voiceSelect).toHaveTextContent("Captain Picard");
+    expect(voiceSelect).toHaveTextContent("Batman [RVC]");
+
+    fireEvent.change(screen.getByTestId("kayock-mode-select"), { target: { value: "native" } });
+    expect(screen.getByTestId("kayock-base-url-input")).toHaveValue("https://127.0.0.1:8766");
+    fireEvent.change(voiceSelect, { target: { value: "batman" } });
+    expect(screen.getByTestId("kayock-vram-warning")).toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("kayock-test-btn"));
+    await waitFor(() =>
+      expect(mocks.testKayockVoiceConnection).toHaveBeenCalledWith({
+        mode: "native",
+        baseUrl: "https://127.0.0.1:8766"
+      })
+    );
+
+    fireEvent.click(screen.getByTestId("save-kayock-settings-btn"));
+    await waitFor(() =>
+      expect(mocks.updateSettings).toHaveBeenCalledWith(
+        expect.objectContaining({
+          kayock_voice_mode: "native",
+          kayock_voice_default_voice: "batman",
+          tts_engine: "kayock-voice"
+        })
+      )
+    );
+
+    // Command Palette jumps cleanly to Kayock Voice menu
+    layoutStore.setActiveTab("chat");
+    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
+    const palInput = await screen.findByTestId("command-palette-input");
+    fireEvent.change(palInput, { target: { value: "Open Kayock Voice" } });
+    fireEvent.keyDown(palInput, { key: "Enter" });
+    expect(await screen.findByTestId("kayock-voice-menu")).toBeInTheDocument();
   });
 });

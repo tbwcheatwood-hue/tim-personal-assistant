@@ -110,6 +110,21 @@ def build_tool_permissions(
                 },
             ]
         )
+    if registry.has("kayock-voice"):
+        perms.extend(
+            [
+                {
+                    "tool": "kayock_voice_status",
+                    "scope": "read-only:kayock-voice",
+                    "enabled": True,
+                },
+                {
+                    "tool": "kayock_voice_list_voices",
+                    "scope": "read-only:kayock-voice",
+                    "enabled": True,
+                },
+            ]
+        )
     perms.extend(
         [
             {"tool": "memory_search", "scope": "read-only:namespace", "enabled": True},

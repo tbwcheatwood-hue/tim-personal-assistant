@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { Mic, MicOff, Square, Volume2 } from "lucide-react";
+import { Mic, MicOff, Settings2, Square, Volume2 } from "lucide-react";
 import { chatStore, useChatSelector } from "../stores/chatStore";
+import { useKayockVoiceSelector } from "../stores/kayockVoiceStore";
+import { layoutStore } from "../stores/layoutStore";
+import { useSettingsSelector } from "../stores/settingsStore";
 import { MechanicalSwitch } from "./MechanicalSwitch";
 
 interface VoiceBarProps {
@@ -14,6 +17,10 @@ export const VoiceBar: React.FC<VoiceBarProps> = React.memo(({ sttHotkey = "Ctrl
   const ttsPreview = useChatSelector((s) => s.ttsPreview);
   const ttsPlaying = useChatSelector((s) => s.ttsPlaying);
   const lastTranscript = useChatSelector((s) => s.lastTranscript);
+  const kvStatus = useKayockVoiceSelector((s) => s.status);
+  const defaultVoice = useSettingsSelector(
+    (s) => s.settingsData?.settings.kayock_voice_default_voice ?? "picard"
+  );
 
   const [autoSubmitVoice, setAutoSubmitVoice] = useState(false);
   const [editableTranscript, setEditableTranscript] = useState("");
@@ -99,6 +106,25 @@ export const VoiceBar: React.FC<VoiceBarProps> = React.memo(({ sttHotkey = "Ctrl
           >
             <Square size={12} aria-hidden="true" />
             <span>Stop Audio</span>
+          </button>
+
+          <span
+            className={`badge ${kvStatus?.status === "healthy" ? "badge-live" : "badge-neutral"}`}
+            data-testid="voicebar-kayock-pill"
+            title="Active Kayock Voice profile & status"
+          >
+            KV: {defaultVoice}
+          </span>
+
+          <button
+            type="button"
+            className="btn btn-sm"
+            aria-label="Open Kayock Voice options"
+            title="Kayock Voice Options"
+            onClick={() => layoutStore.openKayockVoiceOptions()}
+            data-testid="voice-kayock-settings-btn"
+          >
+            <Settings2 size={13} aria-hidden="true" />
           </button>
         </div>
       </div>

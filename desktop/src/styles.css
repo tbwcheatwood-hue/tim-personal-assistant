@@ -1151,3 +1151,9 @@ code {
   gap: 0.35rem;
   flex-wrap: wrap;
 }
+
+.range-slider {
+  width: 100%;
+  accent-color: var(--accent-primary);
+  cursor: pointer;
+}

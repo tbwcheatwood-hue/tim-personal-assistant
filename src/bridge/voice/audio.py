@@ -79,6 +79,64 @@ def list_input_devices() -> list[dict[str, Any]]:
     return out
 
 
+def list_output_devices() -> list[dict[str, Any]]:
+    """Return bounded metadata of available audio output devices without crashing."""
+    sd = _load_sounddevice()
+    if sd is None:
+        return []
+    out: list[dict[str, Any]] = []
+    try:
+        devices = sd.query_devices()
+        default_out = None
+        try:
+            default_pair = sd.default.device
+            if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 2:
+                default_out = int(default_pair[1])
+        except (TypeError, ValueError, AttributeError):
+            default_out = None
+        for idx, d in enumerate(devices[:32]):
+            channels = int(d.get("max_output_channels", 0))
+            if channels > 0:
+                out.append(
+                    {
+                        "id": str(idx),
+                        "name": str(d.get("name", f"Output {idx}"))[:120],
+                        "channels": channels,
+                        "is_default": default_out == idx,
+                    }
+                )
+    except (OSError, RuntimeError, ValueError) as exc:
+        _LOG.debug("sounddevice output device enumeration failed: %s", exc)
+    return out
+
+
+def scale_wav_volume(wav_bytes: bytes, volume: float) -> bytes:
+    """Scale 16-bit PCM WAV frames by [0.0, 1.0] in memory."""
+    clamped = max(0.0, min(1.0, float(volume)))
+    if clamped >= 0.999:
+        return wav_bytes
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            frames = wf.readframes(wf.getnframes())
+    except wave.Error:
+        return wav_bytes
+    if sampwidth != SAMPLE_WIDTH_BYTES or not frames:
+        return wav_bytes
+    samples = array.array("h")
+    samples.frombytes(frames)
+    scaled = array.array("h", (max(-32768, min(32767, int(s * clamped))) for s in samples))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out_wf:
+        out_wf.setnchannels(nchannels)
+        out_wf.setsampwidth(sampwidth)
+        out_wf.setframerate(framerate)
+        out_wf.writeframes(scaled.tobytes())
+    return buf.getvalue()
+
+
 def detect_playback_backend() -> str:
     """Return available audio output backend across Linux (PipeWire/ALSA) and Windows."""
     sd = _load_sounddevice()
@@ -374,11 +432,18 @@ class AudioPlayer:
     def is_playing(self) -> bool:
         return self._playing
 
-    async def play_wav(self, wav_bytes: bytes) -> dict[str, Any]:
+    async def play_wav(
+        self,
+        wav_bytes: bytes,
+        *,
+        volume: float = 1.0,
+        device: str | None = None,
+    ) -> dict[str, Any]:
         """Play WAV bytes using available backend and allow instant cancellation."""
         backend = detect_playback_backend()
         if backend == "unavailable":
             return {"played": False, "backend": "unavailable", "error": "No audio output backend"}
+        prepared_wav = scale_wav_volume(wav_bytes, volume)
 
         async with self._lock:
             await self._stop_locked()
@@ -396,13 +461,23 @@ class AudioPlayer:
             try:
                 import numpy as np
 
-                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                with wave.open(io.BytesIO(prepared_wav), "rb") as wf:
                     rate = wf.getframerate()
+                    channels = wf.getnchannels()
                     frames = wf.readframes(wf.getnframes())
-                    arr = np.frombuffer(frames, dtype=np.int16)
+                    play_arr: Any = np.frombuffer(frames, dtype=np.int16)
+                    if channels > 1:
+                        play_arr = play_arr.reshape(-1, channels)
+
+                play_kwargs: dict[str, Any] = {"samplerate": rate}
+                if device is not None and str(device).strip():
+                    cleaned_dev = str(device).strip()
+                    play_kwargs["device"] = (
+                        int(cleaned_dev) if cleaned_dev.isdigit() else cleaned_dev
+                    )
 
                 def _play() -> None:
-                    sd.play(arr, samplerate=rate)
+                    sd.play(play_arr, **play_kwargs)
                     sd.wait()
 
                 await asyncio.to_thread(_play)
@@ -417,7 +492,7 @@ class AudioPlayer:
 
             try:
                 await asyncio.to_thread(
-                    winsound.PlaySound, wav_bytes, winsound.SND_MEMORY
+                    winsound.PlaySound, prepared_wav, winsound.SND_MEMORY
                 )
                 return {"played": True, "backend": "winsound", "error": None}
             finally:
@@ -444,7 +519,7 @@ class AudioPlayer:
             )
             self._proc = proc
         try:
-            await asyncio.wait_for(proc.communicate(input=wav_bytes), timeout=60.0)
+            await asyncio.wait_for(proc.communicate(input=prepared_wav), timeout=60.0)
             err_msg = None if proc.returncode == 0 else f"{bin_name} exited {proc.returncode}"
             return {
                 "played": proc.returncode == 0,

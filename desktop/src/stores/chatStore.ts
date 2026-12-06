@@ -10,6 +10,7 @@ import type {
   VoiceTTSPreview
 } from "../types";
 import { approvalStore } from "./approvalStore";
+import { settingsStore } from "./settingsStore";
 import { telemetryStore } from "./telemetryStore";
 
 export interface DraftInjection {
@@ -234,11 +235,31 @@ export const chatStore = {
     });
 
     const isFinished = ev.type === "done" || ev.type === "error";
+    const finishedMsg =
+      ev.type === "done"
+        ? nextMessages.find((m) => m.id === ev.request_id && m.role === "assistant")
+        : undefined;
     updateState({
       sessionId: ev.session_id ?? state.sessionId,
       messages: nextMessages,
       streaming: isFinished ? false : state.streaming
     });
+
+    if (
+      finishedMsg &&
+      finishedMsg.content.trim() &&
+      !state.voiceStatus?.muted &&
+      settingsStore.getSnapshot().settingsData?.settings.kayock_voice_auto_speak
+    ) {
+      const replyText = finishedMsg.content.trim().slice(0, 1000);
+      const reqPreview =
+        settingsStore.getSnapshot().settingsData?.settings.require_tts_preview ?? true;
+      if (reqPreview) {
+        void this.previewSpeech(replyText);
+      } else if (state.voiceStatus?.tts_consent) {
+        void bridgeApi.kayockVoicePreviewSpeak({ text: replyText, consentGranted: true });
+      }
+    }
   },
 
   async refreshVoice(): Promise<void> {

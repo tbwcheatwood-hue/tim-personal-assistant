@@ -15,10 +15,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from bridge.adapters.homelab import HomelabAllowlistConfig
 from bridge.orchestrator.gemini_provider import DEFAULT_GEMINI_MODEL, GEMINI_MODELS
 from bridge.policy import (
+    DEFAULT_KAYOCK_VOICE_URL,
     DEFAULT_LM_STUDIO_URL,
     DEFAULT_TEMU_BORG_URL,
     BridgeConfig,
     PolicyViolationError,
+    validate_kayock_voice_url,
     validate_loopback_url,
     validate_temu_borg_url,
 )
@@ -30,8 +32,10 @@ AVAILABLE_ADAPTERS: tuple[str, ...] = (
     "homelab",
     "calendar-tasks",
     "voice",
+    "kayock-voice",
 )
 WHISPER_MODEL_RE = re.compile(r"^[a-zA-Z0-9._/-]{1,64}$")
+VOICE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 MAX_SETTINGS_BYTES = 64 * 1024
 
 
@@ -93,8 +97,17 @@ class UserSettings(BaseModel):
     voice_input_device: str | None = None
     whisper_model: str = "base.en"
     stt_hotkey: str = "Ctrl+Shift+M"
-    tts_engine: Literal["auto", "piper", "spd-say"] = "auto"
+    tts_engine: Literal["auto", "kayock-voice", "piper", "spd-say"] = "auto"
     require_tts_preview: bool = True
+    kayock_voice_enabled: bool = True
+    kayock_voice_mode: Literal["openai_adapter", "native"] = "openai_adapter"
+    kayock_voice_base_url: str = DEFAULT_KAYOCK_VOICE_URL
+    kayock_voice_default_voice: str = "picard"
+    kayock_voice_speed: float = Field(default=1.0, ge=0.5, le=2.0)
+    kayock_voice_volume: float = Field(default=1.0, ge=0.0, le=1.0)
+    kayock_voice_output_device: str | None = None
+    kayock_voice_auto_speak: bool = False
+    kayock_voice_rvc_memory_safe: bool = True
     theme: Literal["dark-high-contrast", "dark-slate"] = "dark-high-contrast"
     font_scale: Literal["normal", "large"] = "normal"
     launch_on_startup: bool = False
@@ -116,6 +129,31 @@ class UserSettings(BaseModel):
     @classmethod
     def _validate_temu_url(cls, value: str) -> str:
         return validate_temu_borg_url(value)
+
+    @field_validator("kayock_voice_base_url")
+    @classmethod
+    def _validate_kayock_url(cls, value: str) -> str:
+        return validate_kayock_voice_url(value)
+
+    @field_validator("kayock_voice_default_voice")
+    @classmethod
+    def _validate_kayock_voice_id(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not VOICE_ID_RE.fullmatch(cleaned):
+            raise ValueError("Invalid kayock_voice_default_voice identifier")
+        return cleaned
+
+    @field_validator("kayock_voice_output_device")
+    @classmethod
+    def _validate_kayock_output_device(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if len(cleaned) > 64:
+            raise ValueError("kayock_voice_output_device identifier exceeds 64 characters")
+        return cleaned
 
     @field_validator("disabled_adapters")
     @classmethod
@@ -164,6 +202,9 @@ class UserSettings(BaseModel):
             "default_gemini_model",
             "lm_studio_base_url",
             "temu_borg_base_url",
+            "kayock_voice_base_url",
+            "kayock_voice_default_voice",
+            "kayock_voice_output_device",
             "voice_input_device",
             "whisper_model",
             "stt_hotkey",
@@ -237,6 +278,15 @@ class SettingsStore:
             require_tts_preview=resolved.require_tts_preview,
             voice_input_device=resolved.voice_input_device,
             tts_engine=resolved.tts_engine,
+            kayock_voice_enabled=resolved.kayock_voice_enabled,
+            kayock_voice_mode=resolved.kayock_voice_mode,
+            kayock_voice_base_url=resolved.kayock_voice_base_url,
+            kayock_voice_default_voice=resolved.kayock_voice_default_voice,
+            kayock_voice_speed=resolved.kayock_voice_speed,
+            kayock_voice_volume=resolved.kayock_voice_volume,
+            kayock_voice_output_device=resolved.kayock_voice_output_device,
+            kayock_voice_auto_speak=resolved.kayock_voice_auto_speak,
+            kayock_voice_rvc_memory_safe=resolved.kayock_voice_rvc_memory_safe,
         )
 
 

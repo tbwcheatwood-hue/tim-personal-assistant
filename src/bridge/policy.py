@@ -18,6 +18,8 @@ import httpx
 
 DEFAULT_LM_STUDIO_URL = "http://127.0.0.1:1234"
 DEFAULT_TEMU_BORG_URL = "http://127.0.0.1:8080"
+DEFAULT_KAYOCK_VOICE_URL = "http://127.0.0.1:8768"
+DEFAULT_KAYOCK_NATIVE_URL = "https://127.0.0.1:8766"
 DEFAULT_TIMEOUT_SECONDS = 3.0
 DEFAULT_MAX_BYTES = 512 * 1024  # 512 KiB
 MAX_ALLOWED_BYTES = 2 * 1024 * 1024  # 2 MiB
@@ -131,6 +133,11 @@ def validate_temu_borg_url(url: str) -> str:
     return _validate_private_url(url, allow_path=False, label="Temu Borg URL")
 
 
+def validate_kayock_voice_url(url: str) -> str:
+    """Validate a Kayock Voice base URL (loopback, RFC1918, CGNAT, or .ts.net/.local, no path)."""
+    return _validate_private_url(url, allow_path=False, label="Kayock Voice URL")
+
+
 def validate_calendar_sync_url(url: str) -> str:
     """Validate an optional read-only calendar sync URL (HTTPS, or HTTP on loopback only)."""
     if not isinstance(url, str) or not url.strip():
@@ -221,6 +228,13 @@ ALLOWLISTED_SERVICES: dict[str, ServiceSpec] = {
         health_path="/health",
         models_path="/v1/models",
     ),
+    "kayock-voice": ServiceSpec(
+        service_id="kayock-voice",
+        owner="local-voice-engine",
+        permission_scope="read-only:health,voices",
+        health_path="/health",
+        models_path="/v1/voices",
+    ),
 }
 
 
@@ -252,6 +266,15 @@ class BridgeConfig:
     require_tts_preview: bool = True
     voice_input_device: str | None = None
     tts_engine: str = "auto"
+    kayock_voice_enabled: bool = True
+    kayock_voice_mode: str = "openai_adapter"
+    kayock_voice_base_url: str = DEFAULT_KAYOCK_VOICE_URL
+    kayock_voice_default_voice: str = "picard"
+    kayock_voice_speed: float = 1.0
+    kayock_voice_volume: float = 1.0
+    kayock_voice_output_device: str | None = None
+    kayock_voice_auto_speak: bool = False
+    kayock_voice_rvc_memory_safe: bool = True
 
     def __post_init__(self) -> None:
         if self.mode not in {"live", "simulated"}:
@@ -298,9 +321,27 @@ class BridgeConfig:
         if not (1 <= int(self.audit_retention_days) <= 365):
             raise PolicyViolationError("audit_retention_days must be between 1 and 365")
         tts_eng = (self.tts_engine or "auto").strip().lower()
-        if tts_eng not in {"auto", "piper", "spd-say"}:
+        if tts_eng not in {"auto", "kayock-voice", "piper", "spd-say"}:
             raise PolicyViolationError(f"Invalid tts_engine: {self.tts_engine!r}")
         object.__setattr__(self, "tts_engine", tts_eng)
+
+        kv_mode = (self.kayock_voice_mode or "openai_adapter").strip().lower()
+        if kv_mode not in {"openai_adapter", "native"}:
+            raise PolicyViolationError(f"Invalid kayock_voice_mode: {self.kayock_voice_mode!r}")
+        object.__setattr__(self, "kayock_voice_mode", kv_mode)
+        object.__setattr__(
+            self,
+            "kayock_voice_base_url",
+            validate_kayock_voice_url(self.kayock_voice_base_url),
+        )
+        kv_voice = (self.kayock_voice_default_voice or "picard").strip()
+        if not re.fullmatch(r"^[a-zA-Z0-9._-]{1,64}$", kv_voice):
+            raise PolicyViolationError("Invalid kayock_voice_default_voice identifier")
+        object.__setattr__(self, "kayock_voice_default_voice", kv_voice)
+        if not (0.5 <= float(self.kayock_voice_speed) <= 2.0):
+            raise PolicyViolationError("kayock_voice_speed must be between 0.5 and 2.0")
+        if not (0.0 <= float(self.kayock_voice_volume) <= 1.0):
+            raise PolicyViolationError("kayock_voice_volume must be between 0.0 and 1.0")
 
     def resolved_calendar_db_path(self) -> Path:
         """Return explicit calendar_db_path or sibling calendar_tasks.db next to memory.db."""
@@ -358,6 +399,9 @@ class BridgeConfig:
             Path(piper_raw).expanduser() if piper_raw and piper_raw.strip() else None
         )
         voice_max_seconds = int(os.environ.get("BRIDGE_VOICE_MAX_SECONDS", 30))
+        kayock_enabled = _parse_bool_env("KAYOCK_VOICE_ENABLED", True)
+        kayock_mode = os.environ.get("KAYOCK_VOICE_MODE", "openai_adapter").strip().lower()
+        kayock_url = os.environ.get("KAYOCK_VOICE_ENDPOINT", DEFAULT_KAYOCK_VOICE_URL)
         return cls(
             mode=mode,
             read_only_mode=read_only_mode,
@@ -378,6 +422,9 @@ class BridgeConfig:
             whisper_device=whisper_device,
             piper_model_path=piper_model_path,
             voice_max_seconds=voice_max_seconds,
+            kayock_voice_enabled=kayock_enabled,
+            kayock_voice_mode=kayock_mode,
+            kayock_voice_base_url=kayock_url,
         )
 
 

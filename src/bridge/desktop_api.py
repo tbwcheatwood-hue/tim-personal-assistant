@@ -24,6 +24,7 @@ from starlette.routing import Route
 
 from bridge.actions import ActionDeniedError, ControlledActionController
 from bridge.adapters.homelab import load_homelab_allowlist
+from bridge.adapters.kayock_voice import KayockVoiceAdapter, validate_voice_id
 from bridge.adapters.registry import AdapterRegistry, create_default_registry
 from bridge.audit import get_audit_logger, redact_text, redact_value
 from bridge.dashboard import collect_dashboard_status, is_valid_loopback_host_header
@@ -50,7 +51,7 @@ from bridge.settings_store import (
     save_allowlist_services_and_nodes,
 )
 from bridge.version import get_version
-from bridge.voice.audio import list_input_devices
+from bridge.voice.audio import list_input_devices, list_output_devices
 from bridge.voice.stt import STTService
 from bridge.voice.tts import TTSService
 
@@ -468,11 +469,26 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
     async def voice_tts_preview(request: Request) -> Response:
         try:
             body = await _read_bounded_json(request)
-            return _json_response(ctx.tts.preview(str(body.get("text", ""))))
-        except PolicyViolationError as exc:
+            voice = body.get("voice")
+            speed = body.get("speed")
+            clean_voice = validate_voice_id(str(voice)) if voice is not None else None
+            clean_speed = float(speed) if speed is not None else None
+            return _json_response(
+                ctx.tts.preview(
+                    str(body.get("text", "")),
+                    voice=clean_voice,
+                    speed=clean_speed,
+                )
+            )
+        except (PolicyViolationError, ValueError, TypeError) as exc:
             return _json_response({"error": redact_text(str(exc))}, status_code=400)
 
     async def voice_tts_play(request: Request) -> Response:
+        if ctx.effective_config().kill_switch:
+            return _json_response(
+                {"error": "Kill switch is active; audio playback is halted"},
+                status_code=403,
+            )
         try:
             body = await _read_bounded_json(request)
             preview_id = str(body.get("preview_id", ""))
@@ -738,8 +754,82 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
             {
                 "devices": list_input_devices(),
                 "selected": ctx.settings.voice_input_device,
+                "output_devices": list_output_devices(),
+                "selected_output": ctx.settings.kayock_voice_output_device,
             }
         )
+
+    async def kayock_voice_status_route(_request: Request) -> Response:
+        adapter = KayockVoiceAdapter(ctx.effective_config())
+        return _json_response(await adapter.check_health())
+
+    async def kayock_voice_voices_route(_request: Request) -> Response:
+        adapter = KayockVoiceAdapter(ctx.effective_config())
+        return _json_response(await adapter.list_voices())
+
+    async def kayock_voice_test_route(request: Request) -> Response:
+        try:
+            body = await _read_bounded_json(request)
+        except PolicyViolationError as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
+        mode_raw = body.get("mode")
+        url_raw = body.get("base_url")
+        mode_override = (
+            str(mode_raw).strip() if isinstance(mode_raw, str) and mode_raw.strip() else None
+        )
+        url_override = (
+            str(url_raw).strip() if isinstance(url_raw, str) and url_raw.strip() else None
+        )
+        adapter = KayockVoiceAdapter(ctx.effective_config())
+        res = await adapter.check_health(
+            mode_override=mode_override,
+            base_url_override=url_override,
+        )
+        return _json_response(res)
+
+    async def kayock_voice_preview_speak_route(request: Request) -> Response:
+        cfg = ctx.effective_config()
+        if cfg.kill_switch:
+            return _json_response(
+                {"error": "Kill switch is active; Kayock Voice playback is halted"},
+                status_code=403,
+            )
+        try:
+            body = await _read_bounded_json(request)
+            text = str(body.get("text", ""))
+            voice_raw = body.get("voice")
+            speed_raw = body.get("speed")
+            clean_voice = (
+                validate_voice_id(str(voice_raw), cfg.kayock_voice_default_voice)
+                if isinstance(voice_raw, str) and voice_raw.strip()
+                else cfg.kayock_voice_default_voice
+            )
+            if speed_raw is not None:
+                if isinstance(speed_raw, bool) or not isinstance(speed_raw, (int, float)):
+                    raise PolicyViolationError("speed must be a number between 0.5 and 2.0")
+                clean_speed = float(speed_raw)
+            else:
+                clean_speed = cfg.kayock_voice_speed
+            if not (0.5 <= clean_speed <= 2.0):
+                raise PolicyViolationError("speed must be between 0.5 and 2.0")
+            consent_granted = body.get("consent_granted")
+            if consent_granted is False or (
+                cfg.require_tts_preview and consent_granted is not True
+            ):
+                preview = ctx.tts.preview(text, voice=clean_voice, speed=clean_speed)
+                return _json_response(preview)
+            played = await ctx.tts.speak_text(
+                text,
+                consent_granted=True,
+                muted=ctx.voice_muted,
+                voice=clean_voice,
+                speed=clean_speed,
+                volume=cfg.kayock_voice_volume,
+                output_device=cfg.kayock_voice_output_device,
+            )
+            return _json_response(played)
+        except (PolicyViolationError, ValueError, TypeError) as exc:
+            return _json_response({"error": redact_text(str(exc))}, status_code=400)
 
     routes = [
         Route("/internal/health", health, methods=["GET"]),
@@ -775,6 +865,14 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
         Route("/api/voice/tts/stop", voice_tts_stop, methods=["POST"]),
         Route("/api/voice/settings", voice_settings, methods=["POST"]),
         Route("/api/voice/devices", voice_devices_route, methods=["GET"]),
+        Route("/api/kayock-voice/status", kayock_voice_status_route, methods=["GET"]),
+        Route("/api/kayock-voice/voices", kayock_voice_voices_route, methods=["GET"]),
+        Route("/api/kayock-voice/test", kayock_voice_test_route, methods=["POST"]),
+        Route(
+            "/api/kayock-voice/preview-speak",
+            kayock_voice_preview_speak_route,
+            methods=["POST"],
+        ),
         Route("/api/settings", get_settings, methods=["GET"]),
         Route("/api/settings", update_settings_route, methods=["POST"]),
         Route("/api/settings/runtime-secret", update_runtime_secret_route, methods=["POST"]),

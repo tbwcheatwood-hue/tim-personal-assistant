@@ -162,4 +162,17 @@ def create_default_registry(*, disabled: set[str] | None = None) -> AdapterRegis
             )
         except ModuleNotFoundError:
             pass
+    if "kayock-voice" not in disabled_ids:
+        try:
+            mod = importlib.import_module("bridge.adapters.kayock_voice")
+            registry.register(
+                AdapterEntry(
+                    service_id="kayock-voice",
+                    metadata=dict(mod.ADAPTER_METADATA),
+                    factory=mod.KayockVoiceAdapter,
+                    tool_names=("kayock_voice_status", "kayock_voice_list_voices"),
+                )
+            )
+        except ModuleNotFoundError:
+            pass
     return registry

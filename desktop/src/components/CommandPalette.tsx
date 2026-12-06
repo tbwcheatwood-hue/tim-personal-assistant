@@ -111,6 +111,13 @@ export const CommandPalette: React.FC = React.memo(() => {
         run: () => void chatStore.stopPlayback()
       },
       {
+        id: "open-kayock-voice",
+        label: "Open Kayock Voice Options",
+        category: "Voice",
+        keywords: "kayock voice options piper rvc kokoro speed volume",
+        run: () => layoutStore.openKayockVoiceOptions()
+      },
+      {
         id: "toggle-inspector",
         label: "Workspace: Toggle Right Inspector",
         category: "Layout",

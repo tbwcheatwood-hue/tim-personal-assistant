@@ -12,6 +12,7 @@ import { TelemetryHeader } from "./components/TelemetryHeader";
 import { TitleBar } from "./components/TitleBar";
 import { approvalStore } from "./stores/approvalStore";
 import { chatStore } from "./stores/chatStore";
+import { kayockVoiceStore } from "./stores/kayockVoiceStore";
 import {
   layoutStore,
   MAX_INSPECTOR_WIDTH,
@@ -96,6 +97,7 @@ export const App: React.FC = () => {
     void approvalStore.refreshQueue();
     void chatStore.refreshVoice();
     void settingsStore.refreshSettings();
+    void kayockVoiceStore.refreshStatus();
     return telemetryStore.startPolling(5000);
   }, []);
 

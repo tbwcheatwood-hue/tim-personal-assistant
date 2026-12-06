@@ -1,5 +1,11 @@
 import React, { useEffect, useState } from "react";
-import { layoutStore, type ThemePreset, type UiScale, useLayoutSelector } from "../stores/layoutStore";
+import {
+  layoutStore,
+  type ThemePreset,
+  type UiScale,
+  useLayoutSelector
+} from "../stores/layoutStore";
+import { KayockVoiceMenu } from "./KayockVoiceMenu";
 import { MechanicalSwitch } from "./MechanicalSwitch";
 import type {
   AllowlistNodeEntry,
@@ -16,8 +22,6 @@ import type {
   VoiceInputDevice
 } from "../types";
 
-type SettingsSection = "api" | "adapters" | "security" | "voice" | "system";
-
 const GEMINI_MODEL_OPTIONS = [
   "gemini-4-hydrogen",
   "gemini-4-neon",
@@ -31,7 +35,8 @@ const ADAPTER_LABELS: Record<string, string> = {
   "temu-borg": "Temu Borg Swarm Gateway",
   homelab: "Local PC & Homelab Monitor",
   "calendar-tasks": "Offline Calendar & Tasks",
-  voice: "Local Voice (STT & TTS)"
+  voice: "Local Voice (STT & TTS)",
+  "kayock-voice": "Kayock Voice TTS Engine"
 };
 
 interface SettingsViewProps {
@@ -80,7 +85,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onCreateShortcut,
   onSetLaunchOnStartup
 }) => {
-  const [section, setSection] = useState<SettingsSection>("api");
+  const section = useLayoutSelector((s) => s.settingsSection);
   const [notice, setNotice] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -224,6 +229,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               ["adapters", "Adapters & Homelab"],
               ["security", "Security & Approvals"],
               ["voice", "Voice & Audio"],
+              ["kayock-voice", "Kayock Voice"],
               ["system", "Appearance & System"]
             ] as const
           ).map(([id, label]) => (
@@ -233,7 +239,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               role="tab"
               aria-selected={section === id}
               className={`btn ${section === id ? "btn-primary" : ""}`}
-              onClick={() => setSection(id)}
+              onClick={() => layoutStore.setSettingsSection(id)}
               data-testid={`settings-subtab-${id}`}
             >
               {label}
@@ -851,11 +857,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   onChange={(e) =>
                     setDraft({
                       ...current,
-                      tts_engine: e.target.value as "auto" | "piper" | "spd-say"
+                      tts_engine: e.target.value as "auto" | "kayock-voice" | "piper" | "spd-say"
                     })
                   }
                 >
-                  <option value="auto">Auto (Piper ONNX → spd-say)</option>
+                  <option value="auto">Auto (Kayock Voice → Piper → spd-say)</option>
+                  <option value="kayock-voice">Kayock Voice Engine (Primary)</option>
                   <option value="piper">Piper Offline ONNX</option>
                   <option value="spd-say">Speech Dispatcher (spd-say)</option>
                 </select>
@@ -897,6 +904,15 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           ) : null}
         </div>
+      ) : null}
+
+      {section === "kayock-voice" ? (
+        <KayockVoiceMenu
+          settings={current}
+          busy={busy}
+          onSaveSettings={onSaveSettings}
+          onRefreshDevices={onRefreshVoiceDevices}
+        />
       ) : null}
 
       {section === "system" ? (

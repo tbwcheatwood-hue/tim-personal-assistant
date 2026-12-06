@@ -7,6 +7,9 @@ import type {
   ChatStreamEvent,
   GeminiTestResult,
   HomelabAllowlistResponse,
+  KayockVoiceMode,
+  KayockVoiceStatus,
+  KayockVoicesResponse,
   MemoryProposal,
   ModelsResponse,
   ProviderId,
@@ -17,6 +20,7 @@ import type {
   ShortcutStatus,
   UserSettings,
   VoiceInputDevice,
+  VoiceOutputDevice,
   VoiceSTTResult,
   VoiceStatus,
   VoiceTTSPlayResult,
@@ -124,8 +128,34 @@ export const bridgeApi = {
     services: HomelabAllowlistResponse["services"];
     nodes: HomelabAllowlistResponse["nodes"];
   }): Promise<HomelabAllowlistResponse> => invoke("save_homelab_allowlist", { allowlist: payload }),
-  getVoiceDevices: (): Promise<{ devices: VoiceInputDevice[]; selected: string | null }> =>
-    invoke("get_voice_devices"),
+  getVoiceDevices: (): Promise<{
+    devices: VoiceInputDevice[];
+    selected: string | null;
+    output_devices?: VoiceOutputDevice[];
+    selected_output?: string | null;
+  }> => invoke("get_voice_devices"),
+  getKayockVoiceStatus: (): Promise<KayockVoiceStatus> => invoke("get_kayock_voice_status"),
+  listKayockVoices: (): Promise<KayockVoicesResponse> => invoke("list_kayock_voices"),
+  testKayockVoiceConnection: (params?: {
+    mode?: KayockVoiceMode;
+    baseUrl?: string;
+  }): Promise<KayockVoiceStatus> =>
+    invoke("test_kayock_voice_connection", {
+      mode: params?.mode ?? null,
+      baseUrl: params?.baseUrl ?? null
+    }),
+  kayockVoicePreviewSpeak: (params: {
+    text: string;
+    voice?: string | null;
+    speed?: number | null;
+    consentGranted?: boolean;
+  }): Promise<VoiceTTSPreview | VoiceTTSPlayResult> =>
+    invoke("kayock_voice_preview_speak", {
+      text: params.text,
+      voice: params.voice ?? null,
+      speed: params.speed ?? null,
+      consentGranted: params.consentGranted ?? null
+    }),
   checkShortcutStatus: (): Promise<ShortcutStatus> => invoke("check_shortcut_status"),
   createDesktopShortcut: (params: {
     includeDesktop: boolean;

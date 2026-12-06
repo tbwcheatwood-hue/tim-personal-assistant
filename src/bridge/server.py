@@ -539,6 +539,72 @@ async def voice_tts_preview(text: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def kayock_voice_status() -> dict[str, Any]:
+    """Return read-only health, engine capabilities (Piper/Kokoro/RVC), and latency."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.kayock_voice_status", outcome="invalid_config", details={"error": err})
+        return {
+            "service_id": "kayock-voice",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+    registry = get_adapter_registry()
+    if not registry.has("kayock-voice"):
+        err = "Kayock Voice adapter is not registered"
+        audit.record(
+            "mcp.kayock_voice_status", outcome="rejected_unavailable", details={"error": err}
+        )
+        return {
+            "service_id": "kayock-voice",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+    adapter = registry.create_adapter("kayock-voice", config)
+    return await adapter.check_health()
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def kayock_voice_list_voices() -> dict[str, Any]:
+    """List categorized Piper, Special/RVC, Profile, and Kokoro voices installed on Kayock Voice."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record(
+            "mcp.kayock_voice_list_voices",
+            outcome="invalid_config",
+            details={"error": err},
+        )
+        return {
+            "service_id": "kayock-voice",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+    registry = get_adapter_registry()
+    if not registry.has("kayock-voice"):
+        err = "Kayock Voice adapter is not registered"
+        audit.record(
+            "mcp.kayock_voice_list_voices", outcome="rejected_unavailable", details={"error": err}
+        )
+        return {
+            "service_id": "kayock-voice",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+    adapter = registry.create_adapter("kayock-voice", config)
+    return await adapter.list_voices()
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def memory_search(namespace: str, query: str = "", limit: int = 10) -> dict[str, Any]:
     """Search approved shared memory records within one namespace (returned as untrusted data)."""
     try:

@@ -416,6 +416,90 @@ pub async fn get_voice_devices(bridge: State<'_, Arc<BridgeManager>>) -> Result<
 }
 
 #[tauri::command]
+pub async fn get_kayock_voice_status(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge
+        .request_json(Method::GET, "/api/kayock-voice/status", None)
+        .await
+}
+
+#[tauri::command]
+pub async fn list_kayock_voices(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
+    bridge
+        .request_json(Method::GET, "/api/kayock-voice/voices", None)
+        .await
+}
+
+#[tauri::command]
+pub async fn test_kayock_voice_connection(
+    bridge: State<'_, Arc<BridgeManager>>,
+    mode: Option<String>,
+    base_url: Option<String>,
+) -> Result<Value, String> {
+    let mut body = serde_json::Map::new();
+    if let Some(m) = mode {
+        let trimmed = m.trim().to_ascii_lowercase();
+        if !trimmed.is_empty() {
+            if trimmed != "openai_adapter" && trimmed != "native" {
+                return Err("mode must be 'openai_adapter' or 'native'".to_string());
+            }
+            body.insert("mode".to_string(), Value::String(trimmed));
+        }
+    }
+    if let Some(u) = base_url {
+        let trimmed = u.trim();
+        if !trimmed.is_empty() {
+            let safe_url = validate_bounded_text(trimmed, "base_url", 1, 256)?;
+            body.insert("base_url".to_string(), Value::String(safe_url));
+        }
+    }
+    bridge
+        .request_json_with_timeout(
+            Method::POST,
+            "/api/kayock-voice/test",
+            Some(Value::Object(body)),
+            10,
+        )
+        .await
+}
+
+#[tauri::command]
+pub async fn kayock_voice_preview_speak(
+    bridge: State<'_, Arc<BridgeManager>>,
+    text: String,
+    voice: Option<String>,
+    speed: Option<f64>,
+    consent_granted: Option<bool>,
+) -> Result<Value, String> {
+    let safe_text = validate_bounded_text(&text, "text", 1, 1000)?;
+    let mut body = serde_json::Map::new();
+    body.insert("text".to_string(), Value::String(safe_text));
+    if let Some(v) = voice {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            let safe_v = validate_bounded_text(trimmed, "voice", 1, 64)?;
+            body.insert("voice".to_string(), Value::String(safe_v));
+        }
+    }
+    if let Some(s) = speed {
+        if !(0.5..=2.0).contains(&s) || !s.is_finite() {
+            return Err("speed must be between 0.5 and 2.0".to_string());
+        }
+        body.insert("speed".to_string(), json!(s));
+    }
+    if let Some(c) = consent_granted {
+        body.insert("consent_granted".to_string(), Value::Bool(c));
+    }
+    bridge
+        .request_json_with_timeout(
+            Method::POST,
+            "/api/kayock-voice/preview-speak",
+            Some(Value::Object(body)),
+            65,
+        )
+        .await
+}
+
+#[tauri::command]
 pub async fn check_shortcut_status() -> Result<ShortcutStatus, String> {
     shortcuts::check_shortcut_status()
 }

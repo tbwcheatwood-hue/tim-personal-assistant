@@ -5,6 +5,7 @@ export type ThemePreset = "lavender-olive-copper" | "copper-slate" | "high-contr
 export type UiScale = 90 | 100 | 115 | 130;
 export type ActiveTab = "chat" | "approvals" | "observability" | "settings";
 export type InspectorTab = "approvals" | "traces" | "telemetry";
+export type SettingsSection = "api" | "adapters" | "security" | "voice" | "kayock-voice" | "system";
 
 export const UI_PREFS_STORAGE_KEY = "tim_assistant_ui_prefs_v1";
 
@@ -24,6 +25,7 @@ export interface LayoutState {
   customTitlebar: boolean;
   activeTab: ActiveTab;
   inspectorTab: InspectorTab;
+  settingsSection: SettingsSection;
   commandPaletteOpen: boolean;
 }
 
@@ -90,6 +92,7 @@ function buildInitialState(): LayoutState {
     customTitlebar: prefs.customTitlebar ?? true,
     activeTab: "chat",
     inspectorTab: "telemetry",
+    settingsSection: "api",
     commandPaletteOpen: false
   };
 }
@@ -197,6 +200,15 @@ export const layoutStore = {
   setInspectorTab(inspectorTab: InspectorTab): void {
     if (state.inspectorTab === inspectorTab) return;
     updateState({ inspectorTab, inspectorCollapsed: false });
+  },
+
+  setSettingsSection(settingsSection: SettingsSection): void {
+    if (state.settingsSection === settingsSection) return;
+    updateState({ settingsSection }, false);
+  },
+
+  openKayockVoiceOptions(): void {
+    updateState({ activeTab: "settings", settingsSection: "kayock-voice" }, false);
   },
 
   setCommandPaletteOpen(commandPaletteOpen: boolean): void {

@@ -4,6 +4,7 @@ import { App } from "../App";
 import { bridgeApi } from "../api";
 import { approvalStore } from "../stores/approvalStore";
 import { chatStore } from "../stores/chatStore";
+import { kayockVoiceStore } from "../stores/kayockVoiceStore";
 import { layoutStore } from "../stores/layoutStore";
 import { settingsStore } from "../stores/settingsStore";
 import { telemetryStore } from "../stores/telemetryStore";
@@ -46,6 +47,10 @@ const mocks = vi.hoisted(() => {
     getHomelabAllowlist: vi.fn(),
     saveHomelabAllowlist: vi.fn(),
     getVoiceDevices: vi.fn(),
+    getKayockVoiceStatus: vi.fn(),
+    listKayockVoices: vi.fn(),
+    testKayockVoiceConnection: vi.fn(),
+    kayockVoicePreviewSpeak: vi.fn(),
     checkShortcutStatus: vi.fn(),
     createDesktopShortcut: vi.fn(),
     setLaunchOnStartup: vi.fn()
@@ -82,6 +87,10 @@ vi.mock("../api", () => ({
     getHomelabAllowlist: mocks.getHomelabAllowlist,
     saveHomelabAllowlist: mocks.saveHomelabAllowlist,
     getVoiceDevices: mocks.getVoiceDevices,
+    getKayockVoiceStatus: mocks.getKayockVoiceStatus,
+    listKayockVoices: mocks.listKayockVoices,
+    testKayockVoiceConnection: mocks.testKayockVoiceConnection,
+    kayockVoicePreviewSpeak: mocks.kayockVoicePreviewSpeak,
     checkShortcutStatus: mocks.checkShortcutStatus,
     createDesktopShortcut: mocks.createDesktopShortcut,
     setLaunchOnStartup: mocks.setLaunchOnStartup,
@@ -104,6 +113,7 @@ describe("Tim Personal Assistant Desktop UI", () => {
     chatStore.reset();
     approvalStore.reset();
     settingsStore.reset();
+    kayockVoiceStore.reset();
     mocks.getSafetyState.mockResolvedValue({
       read_only_mode: true,
       actions_enabled: false,
@@ -146,7 +156,62 @@ describe("Tim Personal Assistant Desktop UI", () => {
       nodes: {},
       maintenance_scripts_count: 0
     });
-    mocks.getVoiceDevices.mockResolvedValue({ devices: [], selected: null });
+    mocks.getVoiceDevices.mockResolvedValue({
+      devices: [],
+      selected: null,
+      output_devices: [],
+      selected_output: null
+    });
+    mocks.getKayockVoiceStatus.mockResolvedValue({
+      service_id: "kayock-voice",
+      status: "healthy",
+      mode: "openai_adapter",
+      source: "http://127.0.0.1:8768/health",
+      observed_at: "2026-12-06T01:40:00Z",
+      latency_ms: 4.5,
+      simulated: false,
+      engines: { kokoro: true, piper: true, rvc: true },
+      kokoro_voice_count: 54,
+      profiles_count: 7,
+      special_voices_count: 0,
+      error: null
+    });
+    mocks.listKayockVoices.mockResolvedValue({
+      service_id: "kayock-voice",
+      status: "healthy",
+      mode: "openai_adapter",
+      source: "http://127.0.0.1:8768/v1/voices",
+      observed_at: "2026-12-06T01:40:00Z",
+      latency_ms: 6.2,
+      voices: [
+        {
+          id: "picard",
+          name: "Captain Picard",
+          engine: "piper",
+          category: "piper",
+          lang: "en-US",
+          is_rvc: false
+        }
+      ],
+      categories: {
+        piper: [
+          {
+            id: "picard",
+            name: "Captain Picard",
+            engine: "piper",
+            category: "piper",
+            lang: "en-US",
+            is_rvc: false
+          }
+        ],
+        special_rvc: [],
+        profiles: [],
+        kokoro: []
+      },
+      total_count: 1,
+      truncated: false,
+      error: null
+    });
     mocks.checkShortcutStatus.mockResolvedValue({
       platform: "linux",
       app_menu_path: "/home/user/.local/share/applications/tim-assistant.desktop",

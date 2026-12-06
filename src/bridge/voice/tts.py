@@ -40,17 +40,22 @@ def detect_tts_engine(
     piper_model_path: Path | None = None,
     *,
     preferred_engine: str = "auto",
+    kayock_enabled: bool = False,
 ) -> str:
-    """Detect available local TTS engine honoring preferred_engine ('auto'|'piper'|'spd-say')."""
+    """Detect available local TTS engine honoring preferred_engine & Kayock Voice."""
     pref = (preferred_engine or "auto").strip().lower()
     has_piper = importlib.util.find_spec("piper_tts") is not None
     piper_ready = has_piper and piper_model_path is not None and Path(piper_model_path).is_file()
     spd_ready = bool(shutil.which("spd-say"))
 
+    if pref == "kayock-voice":
+        return "kayock-voice" if kayock_enabled else "unavailable"
     if pref == "piper":
         return "piper" if piper_ready else "unavailable"
     if pref == "spd-say":
         return "spd-say" if spd_ready else "unavailable"
+    if kayock_enabled:
+        return "kayock-voice"
     if piper_ready:
         return "piper"
     if spd_ready:
@@ -67,17 +72,25 @@ class TTSService:
         *,
         player: AudioPlayer | None = None,
         synthesizer: Callable[[str], Awaitable[dict[str, Any]]] | None = None,
+        kayock_adapter_factory: Callable[[BridgeConfig], Any] | None = None,
     ) -> None:
         self._config = config
         self._player = player or AudioPlayer()
         self._synthesizer = synthesizer
+        self._kayock_adapter_factory = kayock_adapter_factory
         self._previews: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._spd_lock = asyncio.Lock()
         self._spd_proc: asyncio.subprocess.Process | None = None
         self._piper_voice: Any = None
         self._audit = get_audit_logger()
 
-    def preview(self, text: str) -> dict[str, Any]:
+    def preview(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        speed: float | None = None,
+    ) -> dict[str, Any]:
         """Validate text and stage a speech preview WITHOUT playing audio."""
         cleaned = validate_tts_text(text)
         preview_id = f"tts_{uuid.uuid4().hex[:16]}"
@@ -87,13 +100,20 @@ class TTSService:
             else detect_tts_engine(
                 self._config.piper_model_path,
                 preferred_engine=self._config.tts_engine,
+                kayock_enabled=self._config.kayock_voice_enabled,
             )
         )
+        selected_voice = (voice or self._config.kayock_voice_default_voice).strip()
+        selected_speed = float(speed if speed is not None else self._config.kayock_voice_speed)
+        if not (0.5 <= selected_speed <= 2.0):
+            raise PolicyViolationError("Speech speed must be between 0.5 and 2.0")
         entry = {
             "preview_id": preview_id,
             "text": cleaned,
             "char_count": len(cleaned),
             "engine": engine,
+            "voice": selected_voice,
+            "speed": selected_speed,
             "created_at": utc_now_iso(),
         }
         while len(self._previews) >= MAX_PREVIEW_ENTRIES:
@@ -126,7 +146,15 @@ class TTSService:
         return buf.getvalue()
 
     async def speak_text(
-        self, text: str, *, consent_granted: bool, muted: bool = False
+        self,
+        text: str,
+        *,
+        consent_granted: bool,
+        muted: bool = False,
+        voice: str | None = None,
+        speed: float | None = None,
+        volume: float | None = None,
+        output_device: str | None = None,
     ) -> dict[str, Any]:
         """Synthesize and play validated text ONLY when explicit consent is granted."""
         if not consent_granted:
@@ -170,10 +198,64 @@ class TTSService:
         engine = detect_tts_engine(
             self._config.piper_model_path,
             preferred_engine=self._config.tts_engine,
+            kayock_enabled=self._config.kayock_voice_enabled,
         )
+        effective_vol = (
+            float(volume) if volume is not None else float(self._config.kayock_voice_volume)
+        )
+        effective_dev = (
+            output_device if output_device is not None else self._config.kayock_voice_output_device
+        )
+        if engine == "kayock-voice":
+            from bridge.adapters.kayock_voice import KayockVoiceAdapter
+
+            adapter = (
+                self._kayock_adapter_factory(self._config)
+                if self._kayock_adapter_factory is not None
+                else KayockVoiceAdapter(self._config)
+            )
+            wav_bytes, synth_meta = await adapter.synthesize_wav(
+                cleaned,
+                voice=voice,
+                speed=speed,
+                consent_granted=True,
+            )
+            if wav_bytes is None:
+                return {
+                    "played": False,
+                    "status": synth_meta.get("status", "unavailable"),
+                    "engine": "kayock-voice",
+                    "voice": synth_meta.get("voice"),
+                    "char_count": len(cleaned),
+                    "simulated": False,
+                    "error": synth_meta.get("error") or "Kayock Voice synthesis failed",
+                }
+            play_res = await self._player.play_wav(
+                wav_bytes, volume=effective_vol, device=effective_dev
+            )
+            self._audit.record(
+                "voice.tts.play",
+                outcome="ok" if play_res["played"] else "error",
+                details={
+                    "engine": "kayock-voice",
+                    "voice": synth_meta.get("voice"),
+                    "char_count": len(cleaned),
+                },
+            )
+            return {
+                "played": play_res["played"],
+                "status": "played" if play_res["played"] else "unavailable",
+                "engine": "kayock-voice",
+                "voice": synth_meta.get("voice"),
+                "char_count": len(cleaned),
+                "simulated": False,
+                "error": play_res.get("error"),
+            }
         if engine == "piper":
             wav_bytes = await asyncio.to_thread(self._synthesize_piper_wav, cleaned)
-            play_res = await self._player.play_wav(wav_bytes)
+            play_res = await self._player.play_wav(
+                wav_bytes, volume=effective_vol, device=effective_dev
+            )
             self._audit.record(
                 "voice.tts.play",
                 outcome="ok" if play_res["played"] else "error",
@@ -255,7 +337,13 @@ class TTSService:
         if not isinstance(preview_id, str) or preview_id not in self._previews:
             raise PolicyViolationError(f"TTS preview {preview_id!r} not found")
         entry = self._previews[preview_id]
-        res = await self.speak_text(entry["text"], consent_granted=True, muted=muted)
+        res = await self.speak_text(
+            entry["text"],
+            consent_granted=True,
+            muted=muted,
+            voice=entry.get("voice"),
+            speed=entry.get("speed"),
+        )
         return {"preview_id": preview_id, **res}
 
     async def _stop_spd_locked(self) -> bool:
