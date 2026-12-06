@@ -54,6 +54,26 @@ def build_tool_permissions(
                 },
             ]
         )
+    if registry.has("calendar-tasks"):
+        perms.extend(
+            [
+                {
+                    "tool": "calendar_upcoming_events",
+                    "scope": "read-only:calendar-tasks",
+                    "enabled": True,
+                },
+                {
+                    "tool": "tasks_search",
+                    "scope": "read-only:calendar-tasks",
+                    "enabled": True,
+                },
+                {
+                    "tool": "daily_briefing",
+                    "scope": "read-only:calendar-tasks",
+                    "enabled": True,
+                },
+            ]
+        )
     perms.extend(
         [
             {"tool": "memory_search", "scope": "read-only:namespace", "enabled": True},

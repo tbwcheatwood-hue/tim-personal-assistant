@@ -96,6 +96,58 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
         },
     },
     {
+        "name": "calendar_upcoming_events",
+        "description": "List read-only upcoming local and synced calendar events.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "days": {
+                    "type": "integer",
+                    "description": "Number of days ahead to include (1-90).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Maximum number of events (1-50).",
+                },
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "tasks_search",
+        "description": "Search local tasks by substring and status.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "Substring query on title/notes."},
+                "status": {
+                    "type": "string",
+                    "enum": ["open", "in_progress", "completed", "cancelled", "all"],
+                    "description": "Task status filter.",
+                },
+                "limit": {"type": "integer", "description": "Maximum tasks to return (1-50)."},
+            },
+            "required": [],
+        },
+    },
+    {
+        "name": "daily_briefing",
+        "description": (
+            "Generate a read-only daily schedule briefing "
+            "(events, due today, overdue, and urgent tasks)."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "date": {
+                    "type": "string",
+                    "description": "Optional YYYY-MM-DD UTC date (defaults to today).",
+                }
+            },
+            "required": [],
+        },
+    },
+    {
         "name": "memory_search",
         "description": (
             "Search approved shared memory records within one project namespace "
@@ -170,18 +222,17 @@ _TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "name": "action_preview",
         "description": (
             "Queue a side-effect-free controlled action preview for human approval "
-            "(bounded_text_preview, homelab_restart_service, or "
-            "homelab_run_maintenance_script). Never executes or mints an approval token."
+            "(bounded_text_preview, homelab_restart_service, homelab_run_maintenance_script, "
+            "calendar_task_create, calendar_task_update, calendar_task_complete, "
+            "calendar_event_create, calendar_event_update, or calendar_event_delete). "
+            "Never executes or mints an approval token."
         ),
         "parameters": {
             "type": "object",
             "properties": {
                 "action_name": {
                     "type": "string",
-                    "description": (
-                        "Allowlisted action name: bounded_text_preview, "
-                        "homelab_restart_service, or homelab_run_maintenance_script."
-                    ),
+                    "description": "Allowlisted controlled action name.",
                 },
                 "args": {
                     "type": "object",
@@ -335,6 +386,52 @@ class BridgeToolExecutor:
                 else:
                     adapter = self._registry.create_adapter("homelab", config)
                     result = await adapter.get_node_status(str(args.get("node_id", "")))
+            elif name == "calendar_upcoming_events":
+                if not self._registry.has("calendar-tasks"):
+                    result = {
+                        "service_id": "calendar-tasks",
+                        "status": "rejected",
+                        "error": "Calendar & tasks adapter is not registered",
+                    }
+                else:
+                    raw_days = args.get("days", 7)
+                    raw_limit = args.get("limit", 25)
+                    if isinstance(raw_days, bool) or not isinstance(raw_days, int):
+                        raise PolicyViolationError("days must be an integer")
+                    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                        raise PolicyViolationError("limit must be an integer")
+                    adapter = self._registry.create_adapter("calendar-tasks", config)
+                    result = await adapter.list_upcoming_events(days=raw_days, limit=raw_limit)
+            elif name == "tasks_search":
+                if not self._registry.has("calendar-tasks"):
+                    result = {
+                        "service_id": "calendar-tasks",
+                        "status": "rejected",
+                        "error": "Calendar & tasks adapter is not registered",
+                    }
+                else:
+                    raw_limit = args.get("limit", 25)
+                    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):
+                        raise PolicyViolationError("limit must be an integer")
+                    adapter = self._registry.create_adapter("calendar-tasks", config)
+                    result = await adapter.search_tasks(
+                        query=str(args.get("query", "")),
+                        status=str(args.get("status", "open")),
+                        limit=raw_limit,
+                    )
+            elif name == "daily_briefing":
+                if not self._registry.has("calendar-tasks"):
+                    result = {
+                        "service_id": "calendar-tasks",
+                        "status": "rejected",
+                        "error": "Calendar & tasks adapter is not registered",
+                    }
+                else:
+                    adapter = self._registry.create_adapter("calendar-tasks", config)
+                    raw_date = args.get("date")
+                    if raw_date is not None and not isinstance(raw_date, str):
+                        raise PolicyViolationError("date must be a string")
+                    result = await adapter.daily_briefing(date=raw_date)
             elif name == "memory_search":
                 raw_limit = args.get("limit", 10)
                 if isinstance(raw_limit, bool) or not isinstance(raw_limit, int):

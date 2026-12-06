@@ -116,6 +116,27 @@ def validate_homelab_health_url(url: str) -> str:
     raise PolicyViolationError(f"Public IP target {host!r} is prohibited by homelab policy")
 
 
+def validate_calendar_sync_url(url: str) -> str:
+    """Validate an optional read-only calendar sync URL (HTTPS, or HTTP on loopback only)."""
+    if not isinstance(url, str) or not url.strip():
+        raise PolicyViolationError("Calendar sync URL must be a non-empty string")
+    parsed = urlsplit(url.strip())
+    if parsed.username or parsed.password:
+        raise PolicyViolationError("Calendar sync URL must not embed credentials")
+    if ".." in parsed.path.split("/"):
+        raise PolicyViolationError("Calendar sync URL path must not contain '..' segments")
+    if parsed.fragment:
+        raise PolicyViolationError("Calendar sync URL must not include fragments")
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise PolicyViolationError("Calendar sync URL must include a host")
+    if parsed.scheme == "https":
+        return url.strip()
+    if parsed.scheme == "http" and host in LOOPBACK_HOSTS:
+        return url.strip()
+    raise PolicyViolationError("Calendar sync URL must use https (or http on loopback)")
+
+
 def _parse_bool_env(name: str, default: bool) -> bool:
     raw = os.environ.get(name)
     if raw is None:
@@ -154,6 +175,13 @@ ALLOWLISTED_SERVICES: dict[str, ServiceSpec] = {
         health_path="",
         models_path="",
     ),
+    "calendar-tasks": ServiceSpec(
+        service_id="calendar-tasks",
+        owner="personal-schedule",
+        permission_scope="read-only:events,tasks,briefing",
+        health_path="",
+        models_path="",
+    ),
 }
 
 
@@ -171,6 +199,10 @@ class BridgeConfig:
     memory_db_path: Path = Path("data/memory.db")
     audit_log_path: Path | None = None
     homelab_config_path: Path | None = None
+    calendar_db_path: Path | None = None
+    calendar_sync_enabled: bool = False
+    calendar_sync_provider: str = "none"
+    calendar_sync_url: str | None = None
 
     def __post_init__(self) -> None:
         if self.mode not in {"live", "simulated"}:
@@ -186,6 +218,26 @@ class BridgeConfig:
             raise PolicyViolationError(
                 f"max_bytes must be between {MIN_ALLOWED_BYTES} and {MAX_ALLOWED_BYTES}"
             )
+        norm_provider = (self.calendar_sync_provider or "none").strip().lower()
+        if norm_provider not in {"none", "google", "caldav"}:
+            raise PolicyViolationError(
+                f"Invalid calendar_sync_provider: {self.calendar_sync_provider!r}"
+            )
+        object.__setattr__(self, "calendar_sync_provider", norm_provider)
+        if self.calendar_sync_url is not None and self.calendar_sync_url.strip():
+            object.__setattr__(
+                self,
+                "calendar_sync_url",
+                validate_calendar_sync_url(self.calendar_sync_url),
+            )
+        else:
+            object.__setattr__(self, "calendar_sync_url", None)
+
+    def resolved_calendar_db_path(self) -> Path:
+        """Return explicit calendar_db_path or sibling calendar_tasks.db next to memory.db."""
+        if self.calendar_db_path is not None:
+            return Path(self.calendar_db_path)
+        return Path(self.memory_db_path).parent / "calendar_tasks.db"
 
     @classmethod
     def from_env(cls, repo_root: Path | None = None) -> BridgeConfig:
@@ -222,6 +274,13 @@ class BridgeConfig:
         homelab_config_path = (
             Path(homelab_raw).expanduser() if homelab_raw and homelab_raw.strip() else None
         )
+        cal_db_raw = os.environ.get("BRIDGE_CALENDAR_DB")
+        cal_db_path = (
+            Path(cal_db_raw).expanduser() if cal_db_raw and cal_db_raw.strip() else None
+        )
+        cal_sync_enabled = _parse_bool_env("BRIDGE_CALENDAR_SYNC_ENABLED", False)
+        cal_sync_provider = os.environ.get("BRIDGE_CALENDAR_SYNC_PROVIDER", "none")
+        cal_sync_url = os.environ.get("BRIDGE_CALENDAR_SYNC_URL")
         return cls(
             mode=mode,
             read_only_mode=read_only_mode,
@@ -233,6 +292,10 @@ class BridgeConfig:
             memory_db_path=db_path,
             audit_log_path=audit_log_path,
             homelab_config_path=homelab_config_path,
+            calendar_db_path=cal_db_path,
+            calendar_sync_enabled=cal_sync_enabled,
+            calendar_sync_provider=cal_sync_provider,
+            calendar_sync_url=cal_sync_url,
         )
 
 

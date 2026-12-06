@@ -297,6 +297,127 @@ async def homelab_node_status(node_id: str) -> dict[str, Any]:
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def calendar_upcoming_events(days: int = 7, limit: int = 25) -> dict[str, Any]:
+    """List read-only upcoming local and synced calendar events within the next N days."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record(
+            "mcp.calendar_upcoming_events", outcome="invalid_config", details={"error": err}
+        )
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "events": [],
+            "count": 0,
+            "error": err,
+        }
+    registry = get_adapter_registry()
+    if not registry.has("calendar-tasks"):
+        err = "Calendar & tasks adapter is not registered"
+        audit.record(
+            "mcp.calendar_upcoming_events", outcome="rejected_unavailable", details={"error": err}
+        )
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "events": [],
+            "count": 0,
+            "error": err,
+        }
+    adapter = registry.create_adapter("calendar-tasks", config)
+    return await adapter.list_upcoming_events(days=days, limit=limit)
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def tasks_search(query: str = "", status: str = "open", limit: int = 25) -> dict[str, Any]:
+    """Search local tasks by substring and status (returned as untrusted_data: true)."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.tasks_search", outcome="invalid_config", details={"error": err})
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "tasks": [],
+            "count": 0,
+            "error": err,
+        }
+    registry = get_adapter_registry()
+    if not registry.has("calendar-tasks"):
+        err = "Calendar & tasks adapter is not registered"
+        audit.record("mcp.tasks_search", outcome="rejected_unavailable", details={"error": err})
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "tasks": [],
+            "count": 0,
+            "error": err,
+        }
+    adapter = registry.create_adapter("calendar-tasks", config)
+    try:
+        return await adapter.search_tasks(query=query, status=status, limit=limit)
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.tasks_search", outcome="rejected", details={"error": err})
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "tasks": [],
+            "count": 0,
+            "error": err,
+        }
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
+async def daily_briefing(date: str | None = None) -> dict[str, Any]:
+    """Generate a read-only daily briefing of events, due-today, overdue, and urgent tasks."""
+    audit = get_audit_logger()
+    try:
+        config = _load_config()
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.daily_briefing", outcome="invalid_config", details={"error": err})
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+    registry = get_adapter_registry()
+    if not registry.has("calendar-tasks"):
+        err = "Calendar & tasks adapter is not registered"
+        audit.record("mcp.daily_briefing", outcome="rejected_unavailable", details={"error": err})
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+    adapter = registry.create_adapter("calendar-tasks", config)
+    try:
+        return await adapter.daily_briefing(date=date)
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.daily_briefing", outcome="rejected", details={"error": err})
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "error": err,
+        }
+
+
+@mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)
 def memory_search(namespace: str, query: str = "", limit: int = 10) -> dict[str, Any]:
     """Search approved shared memory records within one namespace (returned as untrusted data)."""
     try:

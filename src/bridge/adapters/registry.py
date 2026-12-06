@@ -114,4 +114,21 @@ def create_default_registry(*, disabled: set[str] | None = None) -> AdapterRegis
             )
         except ModuleNotFoundError:
             pass
+    if "calendar-tasks" not in disabled_ids:
+        try:
+            mod = importlib.import_module("bridge.adapters.calendar_tasks")
+            registry.register(
+                AdapterEntry(
+                    service_id="calendar-tasks",
+                    metadata=dict(mod.ADAPTER_METADATA),
+                    factory=mod.CalendarTasksAdapter,
+                    tool_names=(
+                        "calendar_upcoming_events",
+                        "tasks_search",
+                        "daily_briefing",
+                    ),
+                )
+            )
+        except ModuleNotFoundError:
+            pass
     return registry
