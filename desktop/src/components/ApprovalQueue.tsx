@@ -121,7 +121,9 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
           <p className="muted-note">No controlled action requests recorded.</p>
         ) : (
           actions.map((a) => {
-            const canAct = a.status === "pending" && !a.is_expired;
+            const canApproveExecute = a.status === "pending" && !a.is_expired;
+            const canDismiss =
+              (a.status === "pending" || a.status === "approved") && !a.is_expired;
             return (
               <div key={a.approval_id} className="card" data-testid={`action-approval-${a.approval_id}`}>
                 <div className="safety-left">
@@ -145,16 +147,18 @@ export const ApprovalQueue: React.FC<ApprovalQueueProps> = ({
                 </p>
                 <pre className="code-block">{JSON.stringify(a.args, null, 2)}</pre>
 
-                {canAct ? (
+                {canDismiss ? (
                   <div className="action-row">
-                    <button
-                      type="button"
-                      className="btn btn-success"
-                      disabled={Boolean(executionBlockedReason)}
-                      onClick={() => onApproveExecuteAction(a.approval_id)}
-                    >
-                      Approve &amp; Execute
-                    </button>
+                    {canApproveExecute ? (
+                      <button
+                        type="button"
+                        className="btn btn-success"
+                        disabled={Boolean(executionBlockedReason)}
+                        onClick={() => onApproveExecuteAction(a.approval_id)}
+                      >
+                        Approve &amp; Execute
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="btn btn-danger"

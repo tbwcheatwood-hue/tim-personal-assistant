@@ -14,10 +14,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 INCLUDE_PATHS = (
     "GEMINI.md",
+    "README.md",
     "VERSION",
     "pyproject.toml",
     "uv.lock",
     ".gemini/settings.json",
+    "config",
     "src",
     "tests",
     "docs",

@@ -295,12 +295,14 @@ class BridgeToolExecutor:
         registry: AdapterRegistry,
         memory: MemoryService,
         actions: ControlledActionController,
+        tts: Any = None,
     ) -> None:
         self._base_config = base_config
         self._safety_state = safety_state
         self._registry = registry
         self._memory = memory
         self._actions = actions
+        self._tts = tts
         self._audit = get_audit_logger()
 
     def effective_config(self) -> BridgeConfig:
@@ -474,6 +476,8 @@ class BridgeToolExecutor:
                         "status": "rejected",
                         "error": "Voice adapter is not registered",
                     }
+                elif self._tts is not None:
+                    result = self._tts.preview(str(args.get("text", "")))
                 else:
                     adapter = self._registry.create_adapter("voice", config)
                     result = await adapter.tts_preview(str(args.get("text", "")))

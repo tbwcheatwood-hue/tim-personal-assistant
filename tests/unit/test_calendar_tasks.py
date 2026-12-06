@@ -227,3 +227,20 @@ async def test_optional_readonly_sync_disabled_google_and_caldav_ics(
     assert res_caldav["status"] == "healthy"
     assert res_caldav["synced_count"] == 1
     assert json.loads(json.dumps(store.list_events()))[1]["read_only"] is True
+
+
+def test_update_task_preserves_and_clears_due_at(tmp_path: Path) -> None:
+    """Regression test for AUD-P4-10: omitted due_at preserves value; due_at=None clears it."""
+    store = CalendarTasksStore(tmp_path / "cal.db")
+    created = store.create_task(
+        title="Preserve due date",
+        due_at="2026-12-10T10:00:00Z",
+    )
+    assert created["due_at"] is not None
+
+    kept = store.update_task(created["task_id"], title="Renamed task")
+    assert kept["title"] == "Renamed task"
+    assert kept["due_at"] == created["due_at"]
+
+    cleared = store.update_task(created["task_id"], due_at=None)
+    assert cleared["due_at"] is None

@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import shutil
+import threading
 import wave
 from typing import Any
 
@@ -130,6 +131,8 @@ class AudioRecorder:
         self._max_seconds = max(3, min(int(max_seconds), 30))
         self._sample_rate = sample_rate
         self._lock = asyncio.Lock()
+        self._bytes_lock = threading.Lock()
+        self._recorded_bytes = 0
         self._active = False
         self._backend = "unavailable"
         self._chunks: list[bytes] = []
@@ -151,9 +154,14 @@ class AudioRecorder:
                 raise PolicyViolationError(
                     "No audio capture backend available (sounddevice/pw-record/arecord missing)"
                 )
-            self._chunks = []
+            with self._bytes_lock:
+                self._chunks = []
+                self._recorded_bytes = 0
             self._backend = backend
             self._active = True
+            max_bytes = min(
+                MAX_AUDIO_BYTES, self._max_seconds * self._sample_rate * SAMPLE_WIDTH_BYTES
+            )
 
             if backend == "sounddevice":
                 sd = _load_sounddevice()
@@ -165,17 +173,30 @@ class AudioRecorder:
                     if not self._active:
                         return
                     raw = bytes(indata)
-                    if sum(len(c) for c in self._chunks) + len(raw) <= MAX_AUDIO_BYTES:
-                        self._chunks.append(raw)
+                    with self._bytes_lock:
+                        if self._recorded_bytes + len(raw) <= max_bytes:
+                            self._chunks.append(raw)
+                            self._recorded_bytes += len(raw)
 
-                stream = sd.RawInputStream(
-                    samplerate=self._sample_rate,
-                    channels=1,
-                    dtype="int16",
-                    callback=_callback,
-                )
-                stream.start()
-                self._sd_stream = stream
+                stream: Any = None
+                try:
+                    stream = sd.RawInputStream(
+                        samplerate=self._sample_rate,
+                        channels=1,
+                        dtype="int16",
+                        callback=_callback,
+                    )
+                    stream.start()
+                    self._sd_stream = stream
+                except Exception:
+                    self._active = False
+                    self._sd_stream = None
+                    if stream is not None:
+                        try:
+                            stream.close()
+                        except Exception:
+                            _LOG.debug("Failed closing aborted sounddevice stream")
+                    raise
             else:
                 if backend == "pipewire":
                     pw = shutil.which("pw-record") or "pw-record"
@@ -204,12 +225,17 @@ class AudioRecorder:
                         "1",
                         "-",
                     ]
-                self._proc = await asyncio.create_subprocess_exec(
-                    *argv,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-                self._reader_task = asyncio.create_task(self._read_process_stdout())
+                try:
+                    self._proc = await asyncio.create_subprocess_exec(
+                        *argv,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                    self._reader_task = asyncio.create_task(self._read_process_stdout())
+                except Exception:
+                    self._active = False
+                    self._proc = None
+                    raise
 
             return {
                 "recording": True,
@@ -232,7 +258,9 @@ class AudioRecorder:
                 chunk = await proc.stdout.read(3200)
                 if not chunk:
                     break
-                self._chunks.append(chunk)
+                with self._bytes_lock:
+                    self._chunks.append(chunk)
+                    self._recorded_bytes += len(chunk)
                 total += len(chunk)
                 rms = compute_rms_16bit(chunk)
                 if rms >= 0.015:
@@ -244,6 +272,19 @@ class AudioRecorder:
                         break
         except asyncio.CancelledError:
             pass
+        finally:
+            if proc.returncode is None:
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=1.0)
+                except ProcessLookupError:
+                    pass
+                except TimeoutError:
+                    try:
+                        proc.kill()
+                        await proc.wait()
+                    except ProcessLookupError:
+                        pass
 
     async def stop(self) -> bytes:
         """Stop capture and return raw 16-bit mono PCM bytes."""
@@ -259,12 +300,17 @@ class AudioRecorder:
                     self._sd_stream = None
             if self._proc is not None:
                 if self._proc.returncode is None:
-                    self._proc.terminate()
                     try:
+                        self._proc.terminate()
                         await asyncio.wait_for(self._proc.wait(), timeout=1.5)
+                    except ProcessLookupError:
+                        pass
                     except TimeoutError:
-                        self._proc.kill()
-                        await self._proc.wait()
+                        try:
+                            self._proc.kill()
+                            await self._proc.wait()
+                        except ProcessLookupError:
+                            pass
                 self._proc = None
             if self._reader_task is not None:
                 if not self._reader_task.done():
@@ -274,7 +320,8 @@ class AudioRecorder:
                     except asyncio.CancelledError:
                         pass
                 self._reader_task = None
-            return b"".join(self._chunks)
+            with self._bytes_lock:
+                return b"".join(self._chunks)
 
 
 class AudioPlayer:
@@ -284,6 +331,7 @@ class AudioPlayer:
         self._lock = asyncio.Lock()
         self._proc: asyncio.subprocess.Process | None = None
         self._playing = False
+        self._play_id = 0
 
     @property
     def is_playing(self) -> bool:
@@ -297,47 +345,60 @@ class AudioPlayer:
 
         async with self._lock:
             await self._stop_locked()
+            self._play_id += 1
+            my_id = self._play_id
             self._playing = True
 
-            if backend == "sounddevice":
-                sd = _load_sounddevice()
-                if sd is None:
+        if backend == "sounddevice":
+            sd = _load_sounddevice()
+            if sd is None:
+                async with self._lock:
+                    if self._play_id == my_id:
+                        self._playing = False
+                return {"played": False, "backend": "unavailable", "error": "sounddevice error"}
+            try:
+                import numpy as np
+
+                with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+                    rate = wf.getframerate()
+                    frames = wf.readframes(wf.getnframes())
+                    arr = np.frombuffer(frames, dtype=np.int16)
+
+                def _play() -> None:
+                    sd.play(arr, samplerate=rate)
+                    sd.wait()
+
+                await asyncio.to_thread(_play)
+                return {"played": True, "backend": "sounddevice", "error": None}
+            finally:
+                async with self._lock:
+                    if self._play_id == my_id:
+                        self._playing = False
+
+        if backend == "winsound" and os.name == "nt":
+            winsound: Any = importlib.import_module("winsound")
+
+            try:
+                await asyncio.to_thread(
+                    winsound.PlaySound, wav_bytes, winsound.SND_MEMORY
+                )
+                return {"played": True, "backend": "winsound", "error": None}
+            finally:
+                async with self._lock:
+                    if self._play_id == my_id:
+                        self._playing = False
+
+        bin_name = "pw-play" if backend == "pipewire" else "aplay"
+        exe = shutil.which(bin_name)
+        if not exe:
+            async with self._lock:
+                if self._play_id == my_id:
                     self._playing = False
-                    return {"played": False, "backend": "unavailable", "error": "sounddevice error"}
-                try:
-                    import numpy as np
-
-                    with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
-                        rate = wf.getframerate()
-                        frames = wf.readframes(wf.getnframes())
-                        arr = np.frombuffer(frames, dtype=np.int16)
-
-                    def _play() -> None:
-                        sd.play(arr, samplerate=rate)
-                        sd.wait()
-
-                    await asyncio.to_thread(_play)
-                    return {"played": True, "backend": "sounddevice", "error": None}
-                finally:
-                    self._playing = False
-
-            if backend == "winsound" and os.name == "nt":
-                winsound: Any = importlib.import_module("winsound")
-
-                try:
-                    await asyncio.to_thread(
-                        winsound.PlaySound, wav_bytes, winsound.SND_MEMORY
-                    )
-                    return {"played": True, "backend": "winsound", "error": None}
-                finally:
-                    self._playing = False
-
-            bin_name = "pw-play" if backend == "pipewire" else "aplay"
-            exe = shutil.which(bin_name)
-            if not exe:
-                self._playing = False
-                return {"played": False, "backend": "unavailable", "error": f"{bin_name} missing"}
-            argv = [exe, "-"] if backend == "pipewire" else [exe, "-q", "-"]
+            return {"played": False, "backend": "unavailable", "error": f"{bin_name} missing"}
+        argv = [exe, "-"] if backend == "pipewire" else [exe, "-q", "-"]
+        async with self._lock:
+            if self._play_id != my_id:
+                return {"played": False, "backend": backend, "error": "Playback cancelled"}
             proc = await asyncio.create_subprocess_exec(
                 *argv,
                 stdin=asyncio.subprocess.PIPE,
@@ -345,23 +406,28 @@ class AudioPlayer:
                 stderr=asyncio.subprocess.PIPE,
             )
             self._proc = proc
-            try:
-                await asyncio.wait_for(proc.communicate(input=wav_bytes), timeout=60.0)
-                err_msg = None if proc.returncode == 0 else f"{bin_name} exited {proc.returncode}"
-                return {
-                    "played": proc.returncode == 0,
-                    "backend": backend,
-                    "error": err_msg,
-                }
-            except TimeoutError:
-                await self._stop_locked()
-                return {"played": False, "backend": backend, "error": "Audio playback timed out"}
-            finally:
-                self._proc = None
-                self._playing = False
+        try:
+            await asyncio.wait_for(proc.communicate(input=wav_bytes), timeout=60.0)
+            err_msg = None if proc.returncode == 0 else f"{bin_name} exited {proc.returncode}"
+            return {
+                "played": proc.returncode == 0,
+                "backend": backend,
+                "error": err_msg,
+            }
+        except TimeoutError:
+            async with self._lock:
+                if self._play_id == my_id:
+                    await self._stop_locked()
+            return {"played": False, "backend": backend, "error": "Audio playback timed out"}
+        finally:
+            async with self._lock:
+                if self._play_id == my_id:
+                    self._proc = None
+                    self._playing = False
 
     async def _stop_locked(self) -> bool:
-        stopped = False
+        self._play_id += 1
+        stopped = bool(self._playing)
         sd = _load_sounddevice()
         if sd is not None:
             try:
@@ -369,13 +435,25 @@ class AudioPlayer:
                 stopped = True
             except (OSError, RuntimeError, ValueError) as exc:
                 _LOG.debug("sounddevice stop failed: %s", exc)
-        if self._proc is not None and self._proc.returncode is None:
-            self._proc.terminate()
+        if os.name == "nt":
             try:
+                winsound: Any = importlib.import_module("winsound")
+                winsound.PlaySound(None, winsound.SND_PURGE)
+                stopped = True
+            except (ImportError, OSError, RuntimeError) as exc:
+                _LOG.debug("winsound purge failed: %s", exc)
+        if self._proc is not None and self._proc.returncode is None:
+            try:
+                self._proc.terminate()
                 await asyncio.wait_for(self._proc.wait(), timeout=1.0)
+            except ProcessLookupError:
+                pass
             except TimeoutError:
-                self._proc.kill()
-                await self._proc.wait()
+                try:
+                    self._proc.kill()
+                    await self._proc.wait()
+                except ProcessLookupError:
+                    pass
             stopped = True
         self._proc = None
         self._playing = False

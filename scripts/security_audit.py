@@ -33,21 +33,40 @@ def main() -> int:
     )
     tracked_files = [line.strip() for line in tracked_out.splitlines() if line.strip()]
 
-    # 1. Version parity check
+    # 1. Version parity check across Python & desktop manifests
     version_file = (REPO_ROOT / "VERSION").read_text(encoding="utf-8").strip()
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     pkg_version = str(pyproject["project"]["version"])
     runtime_version = get_version()
-    if not (version_file == pkg_version == runtime_version):
+    all_versions = {
+        "VERSION": version_file,
+        "pyproject.toml": pkg_version,
+        "runtime": runtime_version,
+    }
+    if (REPO_ROOT / "desktop").is_dir():
+        desktop_pkg = json.loads(
+            (REPO_ROOT / "desktop" / "package.json").read_text(encoding="utf-8")
+        )
+        cargo_toml = tomllib.loads(
+            (REPO_ROOT / "desktop" / "src-tauri" / "Cargo.toml").read_text(encoding="utf-8")
+        )
+        tauri_conf_data = json.loads(
+            (REPO_ROOT / "desktop" / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8")
+        )
+        all_versions.update(
+            {
+                "desktop/package.json": str(desktop_pkg.get("version", "")),
+                "desktop/src-tauri/Cargo.toml": str(cargo_toml["package"]["version"]),
+                "desktop/src-tauri/tauri.conf.json": str(tauri_conf_data.get("version", "")),
+            }
+        )
+    if len(set(all_versions.values())) != 1:
         findings.append(
             {
                 "id": "AUD-001",
                 "severity": "high",
                 "file": "VERSION",
-                "detail": (
-                    f"Version mismatch: VERSION={version_file}, "
-                    f"pyproject={pkg_version}, runtime={runtime_version}"
-                ),
+                "detail": f"Version mismatch across manifests: {all_versions}",
             }
         )
 

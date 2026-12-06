@@ -221,6 +221,9 @@ def _escape_like(query: str) -> str:
     )
 
 
+_UNSET: Any = object()
+
+
 class CalendarTasksStore:
     """Offline-capable SQLite WAL store for local tasks, events, and read-only synced events."""
 
@@ -555,7 +558,7 @@ class CalendarTasksStore:
         notes: str | None = None,
         status: str | None = None,
         priority: str | None = None,
-        due_at: str | None = None,
+        due_at: Any = _UNSET,
         tags: list[str] | None = None,
     ) -> dict[str, Any]:
         """Update an existing local task."""
@@ -569,11 +572,12 @@ class CalendarTasksStore:
         new_priority = (
             validate_priority(priority) if priority is not None else current["priority"]
         )
-        new_due = (
-            normalize_iso_datetime(due_at, field="due_at")
-            if due_at is not None
-            else current["due_at"]
-        )
+        if due_at is _UNSET:
+            new_due = current["due_at"]
+        elif due_at is None:
+            new_due = None
+        else:
+            new_due = normalize_iso_datetime(due_at, field="due_at")
         new_tags = validate_tags(tags) if tags is not None else current["tags"]
         now = utc_now_iso()
         completed_at = now if new_status == "completed" else current["completed_at"]

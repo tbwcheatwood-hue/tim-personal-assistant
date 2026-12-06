@@ -46,6 +46,7 @@ class OrchestratorRouter:
         registry: AdapterRegistry,
         memory: MemoryService,
         actions: ControlledActionController,
+        tts: Any = None,
         gemini_provider: GeminiProvider | None = None,
         lm_studio_provider: LMStudioProvider | None = None,
     ) -> None:
@@ -58,6 +59,7 @@ class OrchestratorRouter:
             registry=registry,
             memory=memory,
             actions=actions,
+            tts=tts,
         )
         self._gemini = gemini_provider or GeminiProvider(self._tool_executor)
         self._lm_studio = lm_studio_provider or LMStudioProvider(self._tool_executor)

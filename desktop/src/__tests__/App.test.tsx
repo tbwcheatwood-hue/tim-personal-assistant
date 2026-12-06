@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { bridgeApi } from "../api";
 import type { ChatStreamEvent } from "../types";
 
 const mocks = vi.hoisted(() => {
@@ -318,5 +319,44 @@ describe("Tim Personal Assistant Desktop UI", () => {
 
     fireEvent.click(screen.getByTestId("voice-stop-btn"));
     await waitFor(() => expect(mocks.voiceTtsStop).toHaveBeenCalledWith(false));
+  });
+
+  it("handles approved actions dismiss controls and unmounts cleanly on delayed listeners", async () => {
+    mocks.getActionApprovals.mockResolvedValue({
+      approvals: [
+        {
+          approval_id: "apr_stuck",
+          action_name: "bounded_text_preview",
+          args_hash: "deadbeef1234567890",
+          args: { label: "note", text: "stuck" },
+          actor_id: "assistant",
+          status: "approved",
+          is_expired: false,
+          created_at: "2026-12-05T10:00:00Z",
+          expires_at: "2099-12-05T10:02:00Z"
+        }
+      ],
+      count: 1
+    });
+
+    const unlistenSpy = vi.fn();
+    let resolveDelayed!: (fn: () => void) => void;
+    vi.spyOn(bridgeApi, "onChatEvent").mockReturnValueOnce(
+      new Promise<() => void>((resolve) => {
+        resolveDelayed = resolve;
+      })
+    );
+
+    const { unmount } = render(<App />);
+    fireEvent.click(screen.getByRole("button", { name: /Approvals/ }));
+    const card = await screen.findByTestId("action-approval-apr_stuck");
+    expect(card).toHaveTextContent("approved");
+    expect(card).toHaveTextContent("Reject");
+    expect(card).toHaveTextContent("Cancel");
+    expect(card).not.toHaveTextContent("Approve & Execute");
+
+    unmount();
+    resolveDelayed(unlistenSpy);
+    await waitFor(() => expect(unlistenSpy).toHaveBeenCalledTimes(1));
   });
 });

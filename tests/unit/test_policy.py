@@ -251,3 +251,30 @@ def test_audit_logger_survives_stderr_oserror(monkeypatch: pytest.MonkeyPatch) -
     entry = logger.record("test.stderr_fail", outcome="ok", details={"k": "v"})
     assert entry["event_type"] == "test.stderr_fail"
     assert len(logger.recent_events()) == 1
+
+
+@pytest.mark.asyncio
+async def test_calendar_sync_url_and_mcp_validation_boundaries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression test for AUD-P4-14: reject link-local/unspecified IPs & bad MCP bounds."""
+    from bridge import server
+    from bridge.policy import validate_calendar_sync_url
+
+    for bad_url in (
+        "https://169.254.169.254/latest/meta-data",
+        "https://0.0.0.0/cal.ics",
+        "https://[::]/cal.ics",
+        "https://[fe80::1]/cal.ics",
+        "https://224.0.0.1/cal.ics",
+    ):
+        with pytest.raises(PolicyViolationError):
+            validate_calendar_sync_url(bad_url)
+
+    monkeypatch.setenv("BRIDGE_MODE", "simulated")
+    monkeypatch.setenv("BRIDGE_MEMORY_DB", str(tmp_path / "mem.db"))
+    monkeypatch.setenv("BRIDGE_CALENDAR_DB", str(tmp_path / "cal.db"))
+    res = await server.calendar_upcoming_events(days="invalid")  # type: ignore[arg-type]
+    assert res["status"] == "rejected"
+    assert res["untrusted_data"] is True
+    assert res["events"] == []

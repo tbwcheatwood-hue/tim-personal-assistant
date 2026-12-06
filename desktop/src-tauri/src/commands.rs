@@ -101,7 +101,9 @@ pub async fn approve_and_execute_action(
     let body = json!({
         "approved_by": approved_by.unwrap_or_else(|| "operator".to_string()),
     });
-    bridge.request_json(Method::POST, &path, Some(body)).await
+    bridge
+        .request_json_with_timeout(Method::POST, &path, Some(body), 70)
+        .await
 }
 
 #[tauri::command]
@@ -175,7 +177,7 @@ pub async fn voice_stt_start(bridge: State<'_, Arc<BridgeManager>>) -> Result<Va
 #[tauri::command]
 pub async fn voice_stt_stop(bridge: State<'_, Arc<BridgeManager>>) -> Result<Value, String> {
     bridge
-        .request_json(Method::POST, "/api/voice/stt/stop", Some(json!({})))
+        .request_json_with_timeout(Method::POST, "/api/voice/stt/stop", Some(json!({})), 70)
         .await
 }
 
@@ -201,10 +203,11 @@ pub async fn voice_tts_play(
 ) -> Result<Value, String> {
     let safe_id = validate_safe_id(&preview_id)?;
     bridge
-        .request_json(
+        .request_json_with_timeout(
             Method::POST,
             "/api/voice/tts/play",
             Some(json!({ "preview_id": safe_id, "consent_granted": consent_granted })),
+            70,
         )
         .await
 }

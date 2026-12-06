@@ -38,7 +38,18 @@ struct ProcessState {
 pub struct BridgeManager {
     endpoint: Arc<RwLock<Option<BridgeEndpoint>>>,
     process: Arc<Mutex<ProcessState>>,
+    lifecycle_lock: Arc<Mutex<()>>,
     http: reqwest::Client,
+}
+
+pub fn drain_sse_frames(buf: &mut Vec<u8>) -> Vec<String> {
+    let mut frames = Vec::new();
+    while let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        let frame_bytes: Vec<u8> = buf.drain(..pos + 2).collect();
+        let slice = &frame_bytes[..frame_bytes.len().saturating_sub(2)];
+        frames.push(String::from_utf8_lossy(slice).into_owned());
+    }
+    frames
 }
 
 pub fn pick_free_loopback_port() -> Result<u16, String> {
@@ -120,6 +131,7 @@ impl BridgeManager {
                 last_state: "disconnected".to_string(),
                 last_error: None,
             })),
+            lifecycle_lock: Arc::new(Mutex::new(())),
             http,
         })
     }
@@ -138,6 +150,29 @@ impl BridgeManager {
     }
 
     pub async fn start_with_env(
+        &self,
+        python_bin: &Path,
+        repo_root: &Path,
+        extra_env: &[(&str, &str)],
+    ) -> Result<BridgeEndpoint, String> {
+        let _life = self.lifecycle_lock.lock().await;
+        self.start_with_env_inner(python_bin, repo_root, extra_env)
+            .await
+    }
+
+    async fn start_if_not_stopping(&self) -> Result<BridgeEndpoint, String> {
+        let _life = self.lifecycle_lock.lock().await;
+        {
+            let guard = self.process.lock().await;
+            if guard.stopping {
+                return Err("Bridge shutdown requested".to_string());
+            }
+        }
+        let (python_bin, repo_root) = resolve_python_and_repo()?;
+        self.start_with_env_inner(&python_bin, &repo_root, &[]).await
+    }
+
+    async fn start_with_env_inner(
         &self,
         python_bin: &Path,
         repo_root: &Path,
@@ -268,6 +303,16 @@ impl BridgeManager {
         path: &str,
         body: Option<Value>,
     ) -> Result<Value, String> {
+        self.request_json_with_timeout(method, path, body, 15).await
+    }
+
+    pub async fn request_json_with_timeout(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        timeout_secs: u64,
+    ) -> Result<Value, String> {
         let ep = self
             .endpoint
             .read()
@@ -280,7 +325,7 @@ impl BridgeManager {
             .http
             .request(method, &url)
             .bearer_auth(&ep.token)
-            .timeout(Duration::from_secs(15));
+            .timeout(Duration::from_secs(timeout_secs));
 
         if let Some(payload) = body {
             req = req.json(&payload);
@@ -343,16 +388,13 @@ impl BridgeManager {
         }
 
         let mut stream = resp.bytes_stream();
-        let mut buffer = String::new();
+        let mut buffer: Vec<u8> = Vec::new();
 
         while let Some(chunk_res) = stream.next().await {
             let chunk = chunk_res.map_err(|e| format!("Stream read error: {e}"))?;
-            buffer.push_str(&String::from_utf8_lossy(&chunk));
+            buffer.extend_from_slice(&chunk);
 
-            while let Some(sep_idx) = buffer.find("\n\n") {
-                let frame = buffer[..sep_idx].to_string();
-                buffer.drain(..sep_idx + 2);
-
+            for frame in drain_sse_frames(&mut buffer) {
                 let mut data_lines: Vec<&str> = Vec::new();
                 for line in frame.lines() {
                     if let Some(rest) = line.strip_prefix("data:") {
@@ -379,17 +421,25 @@ impl BridgeManager {
     }
 
     pub async fn manual_restart(&self) -> Result<(), String> {
+        let _life = self.lifecycle_lock.lock().await;
         {
             let mut proc_guard = self.process.lock().await;
             proc_guard.restarts = 0;
+            proc_guard.stopping = false;
         }
-        self.shutdown_keep_stopping_false().await;
-        self.start().await.map(|_| ())
+        self.shutdown_inner(false).await;
+        let (python_bin, repo_root) = resolve_python_and_repo()?;
+        self.start_with_env_inner(&python_bin, &repo_root, &[])
+            .await
+            .map(|_| ())
     }
 
-    async fn shutdown_keep_stopping_false(&self) {
+    async fn shutdown_inner(&self, mark_stopping: bool) {
         *self.endpoint.write().await = None;
         let mut proc_guard = self.process.lock().await;
+        if mark_stopping {
+            proc_guard.stopping = true;
+        }
         if let Some(mut child) = proc_guard.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
@@ -398,11 +448,8 @@ impl BridgeManager {
     }
 
     pub async fn shutdown(&self) {
-        {
-            let mut proc_guard = self.process.lock().await;
-            proc_guard.stopping = true;
-        }
-        self.shutdown_keep_stopping_false().await;
+        let _life = self.lifecycle_lock.lock().await;
+        self.shutdown_inner(true).await;
     }
 
     pub fn spawn_monitor(self: &Arc<Self>, app: AppHandle) {
@@ -492,7 +539,7 @@ impl BridgeManager {
 
                 let backoff_secs = 1u64 << (attempt - 1);
                 tokio::time::sleep(Duration::from_secs(backoff_secs)).await;
-                if mgr.start().await.is_ok() {
+                if mgr.start_if_not_stopping().await.is_ok() {
                     let _ = app.emit(
                         "bridge-lifecycle",
                         BridgeLifecycleEvent {
@@ -549,5 +596,24 @@ mod tests {
         mgr.shutdown().await;
         assert!(mgr.health_check().await.is_err());
         let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[test]
+    fn test_drain_sse_frames_split_utf8() {
+        let full = "event: message\ndata: {\"text\":\"hi 🚀\"}\n\n".as_bytes();
+        let emoji_pos = full
+            .windows(4)
+            .position(|w| w == "🚀".as_bytes())
+            .expect("emoji bytes");
+        let mut buf: Vec<u8> = Vec::new();
+        buf.extend_from_slice(&full[..emoji_pos + 2]);
+        assert!(drain_sse_frames(&mut buf).is_empty());
+
+        buf.extend_from_slice(&full[emoji_pos + 2..]);
+        let frames = drain_sse_frames(&mut buf);
+        assert_eq!(frames.len(), 1);
+        assert!(frames[0].contains("🚀"));
+        assert!(!frames[0].contains('\u{FFFD}'));
+        assert!(buf.is_empty());
     }
 }

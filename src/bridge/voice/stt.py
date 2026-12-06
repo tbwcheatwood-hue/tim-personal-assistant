@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import io
-import tempfile
 import wave
 from collections.abc import Callable
 from pathlib import Path
@@ -65,19 +64,14 @@ class STTService:
         if self._transcriber is not None:
             return self._transcriber(wav_bytes)
         model = self._get_whisper_model()
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=True) as tmp:
-            tmp.write(wav_bytes)
-            tmp.flush()
-            segments, info = model.transcribe(tmp.name, vad_filter=True)
-            parts = [
-                seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()
-            ]
-            text = " ".join(parts)
-            return {
-                "text": text.strip(),
-                "language": getattr(info, "language", "en"),
-                "duration": round(float(getattr(info, "duration", 0.0)), 2),
-            }
+        segments, info = model.transcribe(io.BytesIO(wav_bytes), vad_filter=True)
+        parts = [seg.text.strip() for seg in segments if getattr(seg, "text", "").strip()]
+        text = " ".join(parts)
+        return {
+            "text": text.strip(),
+            "language": getattr(info, "language", "en"),
+            "duration": round(float(getattr(info, "duration", 0.0)), 2),
+        }
 
     async def start_recording(self) -> dict[str, Any]:
         """Start bounded microphone recording (or simulated session)."""

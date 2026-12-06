@@ -330,7 +330,19 @@ async def calendar_upcoming_events(days: int = 7, limit: int = 25) -> dict[str, 
             "error": err,
         }
     adapter = registry.create_adapter("calendar-tasks", config)
-    return await adapter.list_upcoming_events(days=days, limit=limit)
+    try:
+        return await adapter.list_upcoming_events(days=days, limit=limit)
+    except (PolicyViolationError, ValueError) as exc:
+        err = redact_text(str(exc))
+        audit.record("mcp.calendar_upcoming_events", outcome="rejected", details={"error": err})
+        return {
+            "service_id": "calendar-tasks",
+            "status": "rejected",
+            "untrusted_data": True,
+            "events": [],
+            "count": 0,
+            "error": err,
+        }
 
 
 @mcp.tool(annotations=_READ_ONLY_ANNOTATIONS)

@@ -13,6 +13,7 @@ import secrets
 import shutil
 import sqlite3
 import subprocess  # nosec B404
+import threading
 import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -166,6 +167,7 @@ class ControlledActionController:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._config = config or BridgeConfig()
+        self._config_lock = threading.Lock()
         self._secret = hmac_secret or secrets.token_bytes(32)
         self._quota_per_hour = max(1, quota_per_hour)
         self._command_runner = command_runner or _run_fixed_argv
@@ -173,13 +175,37 @@ class ControlledActionController:
         self._audit = get_audit_logger()
         self._init_db()
 
+    def _snapshot_config(self) -> BridgeConfig:
+        with self._config_lock:
+            return self._config
+
     def update_config(self, config: BridgeConfig) -> None:
         """Update the controller's active BridgeConfig (e.g., runtime safety flags)."""
-        self._config = config
+        with self._config_lock:
+            self._config = config
+
+    def _mark_approval_failed(self, approval_id: str) -> None:
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                conn.execute(
+                    "UPDATE action_approvals SET status = 'failed' WHERE approval_id = ?",
+                    (approval_id,),
+                )
+                conn.execute("COMMIT;")
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
 
     def _validate_action_args(
-        self, action_name: str, args: dict[str, Any], *, for_execution: bool = False
+        self,
+        action_name: str,
+        args: dict[str, Any],
+        *,
+        for_execution: bool = False,
+        config: BridgeConfig | None = None,
     ) -> dict[str, Any]:
+        cfg = config or self._snapshot_config()
         if action_name == "bounded_text_preview":
             return _validate_preview_args(args)
 
@@ -193,7 +219,7 @@ class ControlledActionController:
                 raise PolicyViolationError(f"Unsupported action arguments: {sorted(unknown)}")
             service_name = validate_service_id(args.get("service_name"))
             allowlist = _load_homelab_allowlist_or_deny(
-                self._config.homelab_config_path, for_execution=for_execution
+                cfg.homelab_config_path, for_execution=for_execution
             )
             spec = allowlist.services.get(service_name)
             if spec is None:
@@ -221,7 +247,7 @@ class ControlledActionController:
                 raise PolicyViolationError(f"Unsupported action arguments: {sorted(unknown)}")
             script_id = validate_service_id(args.get("script_id"))
             allowlist = _load_homelab_allowlist_or_deny(
-                self._config.homelab_config_path, for_execution=for_execution
+                cfg.homelab_config_path, for_execution=for_execution
             )
             script_spec = allowlist.maintenance_scripts.get(script_id)
             if script_spec is None:
@@ -737,8 +763,9 @@ class ControlledActionController:
         if not isinstance(actor_id, str) or not actor_id.strip():
             raise PolicyViolationError("actor_id is required")
         actor = actor_id.strip()[:64]
+        cfg = self._snapshot_config()
 
-        if self._config.kill_switch:
+        if cfg.kill_switch:
             self._audit.record(
                 "action.execute",
                 outcome="denied_kill_switch",
@@ -747,7 +774,7 @@ class ControlledActionController:
             )
             raise ActionDeniedError("Kill switch is active; all actions are halted")
 
-        if self._config.read_only_mode:
+        if cfg.read_only_mode:
             self._audit.record(
                 "action.execute",
                 outcome="denied_read_only",
@@ -756,7 +783,7 @@ class ControlledActionController:
             )
             raise ActionDeniedError("Bridge is in read-only mode")
 
-        if not self._config.actions_enabled:
+        if not cfg.actions_enabled:
             self._audit.record(
                 "action.execute",
                 outcome="denied_disabled",
@@ -765,7 +792,9 @@ class ControlledActionController:
             )
             raise ActionDeniedError("Controlled actions are disabled by default")
 
-        validated_args = self._validate_action_args(action_name, args, for_execution=True)
+        validated_args = self._validate_action_args(
+            action_name, args, for_execution=True, config=cfg
+        )
         args_hash = hashlib.sha256(_canonical_json(validated_args).encode("utf-8")).hexdigest()
         now_dt = datetime.now(UTC)
         now_iso = now_dt.isoformat()
@@ -846,13 +875,76 @@ class ControlledActionController:
                 if quota_row and int(quota_row["cnt"]) >= self._quota_per_hour:
                     raise ActionDeniedError("Hourly action quota exceeded")
 
-                result = self._execute_validated_action(
-                    approval_id=approval_id,
-                    action_name=action_name,
-                    validated_args=validated_args,
-                    now_iso=now_iso,
-                    idempotency_key=idempotency_key,
+                # Claim single-use execution atomically before releasing the SQLite write lock.
+                conn.execute(
+                    "UPDATE action_approvals SET status = 'executing' WHERE approval_id = ?",
+                    (approval_id,),
                 )
+                conn.execute("COMMIT;")
+            except ActionDeniedError as exc:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                self._audit.record(
+                    "action.execute",
+                    outcome="denied",
+                    actor=actor,
+                    details={"approval_id": approval_id, "reason": str(exc)},
+                )
+                raise
+            except Exception:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+        try:
+            result = self._execute_validated_action(
+                approval_id=approval_id,
+                action_name=action_name,
+                validated_args=validated_args,
+                now_iso=now_iso,
+                idempotency_key=idempotency_key,
+                config=cfg,
+            )
+        except ActionDeniedError as exc:
+            self._mark_approval_failed(approval_id)
+            self._audit.record(
+                "action.execute",
+                outcome="denied",
+                actor=actor,
+                details={"approval_id": approval_id, "reason": str(exc)},
+            )
+            raise
+        except (
+            subprocess.TimeoutExpired,
+            OSError,
+            TimeoutError,
+            concurrent.futures.TimeoutError,
+        ) as exc:
+            denied_exc = ActionDeniedError(f"Action execution failed: {redact_text(str(exc))}")
+            self._mark_approval_failed(approval_id)
+            self._audit.record(
+                "action.execute",
+                outcome="denied",
+                actor=actor,
+                details={"approval_id": approval_id, "reason": str(denied_exc)},
+            )
+            raise denied_exc from exc
+        except Exception as exc:
+            denied_exc = ActionDeniedError(
+                f"Action execution error: {redact_text(f'{type(exc).__name__}: {exc}')}"
+            )
+            self._mark_approval_failed(approval_id)
+            self._audit.record(
+                "action.execute",
+                outcome="denied",
+                actor=actor,
+                details={"approval_id": approval_id, "reason": str(denied_exc)},
+            )
+            raise denied_exc from exc
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
                 conn.execute(
                     """
                     UPDATE action_approvals
@@ -879,16 +971,6 @@ class ControlledActionController:
                     ),
                 )
                 conn.execute("COMMIT;")
-            except ActionDeniedError as exc:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                self._audit.record(
-                    "action.execute",
-                    outcome="denied",
-                    actor=actor,
-                    details={"approval_id": approval_id, "reason": str(exc)},
-                )
-                raise
             except Exception:
                 if conn.in_transaction:
                     conn.execute("ROLLBACK;")
@@ -910,7 +992,9 @@ class ControlledActionController:
         validated_args: dict[str, Any],
         now_iso: str,
         idempotency_key: str,
+        config: BridgeConfig | None = None,
     ) -> dict[str, Any]:
+        cfg = config or self._snapshot_config()
         if action_name == "bounded_text_preview":
             return {
                 "executed": True,
@@ -966,7 +1050,7 @@ class ControlledActionController:
         if action_name == "homelab_run_maintenance_script":
             script_id = str(validated_args["script_id"])
             allowlist = _load_homelab_allowlist_or_deny(
-                self._config.homelab_config_path, for_execution=True
+                cfg.homelab_config_path, for_execution=True
             )
             script_spec = allowlist.maintenance_scripts.get(script_id)
             if script_spec is None:
@@ -991,7 +1075,7 @@ class ControlledActionController:
 
         if action_name.startswith("calendar_"):
             cal = _load_calendar_module_or_deny(for_execution=True)
-            store = cal.CalendarTasksStore(self._config.resolved_calendar_db_path())
+            store = cal.CalendarTasksStore(cfg.resolved_calendar_db_path())
             if action_name == "calendar_task_create":
                 record = store.create_task(
                     title=validated_args["title"],
@@ -1018,15 +1102,16 @@ class ControlledActionController:
                     validated_args["current_title"] != existing_task["title"]
                 ):
                     raise ActionDeniedError("Target task title changed since approval")
-                record = store.update_task(
-                    task_id,
-                    title=validated_args.get("title"),
-                    notes=validated_args.get("notes"),
-                    status=validated_args.get("status"),
-                    priority=validated_args.get("priority"),
-                    due_at=validated_args.get("due_at"),
-                    tags=validated_args.get("tags"),
-                )
+                update_kwargs: dict[str, Any] = {
+                    "title": validated_args.get("title"),
+                    "notes": validated_args.get("notes"),
+                    "status": validated_args.get("status"),
+                    "priority": validated_args.get("priority"),
+                    "tags": validated_args.get("tags"),
+                }
+                if "due_at" in validated_args:
+                    update_kwargs["due_at"] = validated_args["due_at"]
+                record = store.update_task(task_id, **update_kwargs)
                 return {
                     "executed": True,
                     "approval_id": approval_id,
@@ -1124,7 +1209,7 @@ class ControlledActionController:
                 speech_res = self._tts_runner(text)
             else:
                 tts_mod = _load_voice_tts_module_or_deny(for_execution=True)
-                svc = tts_mod.TTSService(self._config)
+                svc = tts_mod.TTSService(cfg)
 
                 async def _speak() -> dict[str, Any]:
                     return dict(await svc.speak_text(text, consent_granted=True, muted=False))

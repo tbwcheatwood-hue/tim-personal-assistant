@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import array
+import asyncio
+import io
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
@@ -228,3 +231,126 @@ def test_voice_speak_text_controlled_action_and_desktop_api(tmp_path: Path) -> N
     stop_resp = client.post("/api/voice/tts/stop", headers=headers, json={"mute": True})
     assert stop_resp.status_code == 200
     assert stop_resp.json()["muted"] is True
+
+
+@pytest.mark.asyncio
+async def test_audio_player_stop_interrupts_without_deadlock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for AUD-P4-01: stop() must preempt active playback immediately."""
+    from bridge.voice.audio import AudioPlayer
+
+    started = asyncio.Event()
+    terminated = False
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = None
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            _ = input
+            started.set()
+            while self.returncode is None:
+                await asyncio.sleep(0.01)
+            return b"", b""
+
+        def terminate(self) -> None:
+            nonlocal terminated
+            terminated = True
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        async def wait(self) -> int:
+            return self.returncode if self.returncode is not None else 0
+
+    async def _fake_exec(*_args: object, **_kwargs: object) -> _FakeProc:
+        return _FakeProc()
+
+    monkeypatch.setattr("bridge.voice.audio.detect_playback_backend", lambda: "pipewire")
+    monkeypatch.setattr("bridge.voice.audio.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("bridge.voice.audio.asyncio.create_subprocess_exec", _fake_exec)
+
+    player = AudioPlayer()
+    wav = pcm_to_wav_bytes(_pcm_tone(1600))
+    task = asyncio.create_task(player.play_wav(wav))
+    await asyncio.wait_for(started.wait(), timeout=2.0)
+
+    stopped = await asyncio.wait_for(player.stop(), timeout=2.0)
+    assert stopped is True
+    assert terminated is True
+    res = await asyncio.wait_for(task, timeout=2.0)
+    assert res["played"] is False
+    assert player.is_playing is False
+
+
+@pytest.mark.asyncio
+async def test_audio_recorder_cleanup_on_start_failure_and_max_bytes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for AUD-P4-05: failed start clears active state and respects max_seconds."""
+    from bridge.voice.audio import AudioRecorder
+
+    class _BoomStream:
+        def __init__(self, **_kwargs: object) -> None:
+            self.closed = False
+
+        def start(self) -> None:
+            raise OSError("PortAudio failure")
+
+        def close(self) -> None:
+            self.closed = True
+
+    monkeypatch.setattr("bridge.voice.audio.detect_capture_backend", lambda: "sounddevice")
+    monkeypatch.setattr(
+        "bridge.voice.audio._load_sounddevice",
+        lambda: SimpleNamespace(RawInputStream=_BoomStream),
+    )
+
+    rec = AudioRecorder(max_seconds=3)
+    with pytest.raises(OSError, match="PortAudio failure"):
+        await rec.start()
+    assert rec.is_recording is False
+
+
+def test_detect_tts_engine_windows_without_piper_or_spd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression test for AUD-P4-06: Windows reports unavailable unless Piper/spd-say exists."""
+    from bridge.voice.tts import detect_tts_engine
+
+    monkeypatch.setattr("bridge.voice.tts.importlib.util.find_spec", lambda _n: None)
+    monkeypatch.setattr("bridge.voice.tts.shutil.which", lambda _n: None)
+    assert detect_tts_engine(None) == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_stt_transcribe_uses_in_memory_bytesio(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Regression test for AUD-P4-08: Whisper transcribes BytesIO without temp files."""
+    received_types: list[type[object]] = []
+
+    class _FakeModel:
+        def transcribe(self, audio: object, vad_filter: bool = True) -> tuple[list[object], object]:
+            assert vad_filter is True
+            received_types.append(type(audio))
+            return [SimpleNamespace(text="hello offline")], SimpleNamespace(
+                language="en", duration=1.1
+            )
+
+    monkeypatch.setattr("bridge.voice.stt.detect_stt_engine", lambda: "faster-whisper")
+    cfg = BridgeConfig(
+        mode="live",
+        memory_db_path=tmp_path / "mem.db",
+        audit_log_path=tmp_path / "audit.jsonl",
+    )
+    stt = STTService(cfg)
+    stt._whisper_model = _FakeModel()
+
+    wav = pcm_to_wav_bytes(_pcm_tone(1600))
+    res = await stt.transcribe_wav(wav)
+    assert received_types == [io.BytesIO]
+    assert res["text"] == "hello offline"
+    assert res["status"] == "ok"

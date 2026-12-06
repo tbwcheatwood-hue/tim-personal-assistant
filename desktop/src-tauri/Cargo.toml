@@ -1,6 +1,6 @@
 [package]
 name = "tim-personal-assistant"
-version = "0.1.0"
+version = "0.2.0"
 description = "Tim Personal Assistant — Cross-platform Tauri v2 shell for tim-mcp-bridge"
 authors = ["Tim"]
 edition = "2021"

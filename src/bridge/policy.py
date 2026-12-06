@@ -130,6 +130,16 @@ def validate_calendar_sync_url(url: str) -> str:
     host = (parsed.hostname or "").lower()
     if not host:
         raise PolicyViolationError("Calendar sync URL must include a host")
+    try:
+        ip_obj = ipaddress.ip_address(host.strip("[]"))
+    except ValueError:
+        ip_obj = None
+    if ip_obj is not None and (
+        ip_obj.is_unspecified or ip_obj.is_link_local or ip_obj.is_multicast
+    ):
+        raise PolicyViolationError(
+            f"Calendar sync URL IP target {host!r} is prohibited by policy"
+        )
     if parsed.scheme == "https":
         return url.strip()
     if parsed.scheme == "http" and host in LOOPBACK_HOSTS:

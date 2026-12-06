@@ -182,3 +182,58 @@ def test_desktop_api_chat_stream_and_status(tmp_path: Path) -> None:
     )
     assert sse_resp.status_code == 200
     assert "event: error" in sse_resp.text
+
+
+def test_desktop_api_voice_consent_and_shared_tts_preview(tmp_path: Path) -> None:
+    """Regression test for AUD-P4-02, AUD-P4-04, and AUD-P4-07."""
+    client, ctx, headers = _make_client(tmp_path)
+
+    # Enable sticky TTS consent, then send explicit consent_granted=False -> must reject 403
+    settings_res = client.post(
+        "/api/voice/settings", headers=headers, json={"tts_consent": True, "muted": False}
+    )
+    assert settings_res.status_code == 200
+    assert settings_res.json()["tts_consent"] is True
+
+    import asyncio
+
+    tool_res, _ = asyncio.run(
+        ctx.router._tool_executor.execute("voice_tts_preview", {"text": "Agent preview ready"})
+    )
+    preview_id = tool_res["preview_id"]
+
+    denied_play = client.post(
+        "/api/voice/tts/play",
+        headers=headers,
+        json={"preview_id": preview_id, "consent_granted": False},
+    )
+    assert denied_play.status_code == 403
+
+    ok_play = client.post(
+        "/api/voice/tts/play",
+        headers=headers,
+        json={"preview_id": preview_id},
+    )
+    assert ok_play.status_code == 200
+    assert ok_play.json()["played"] is True
+
+    # Approved voice_speak_text respects DesktopBridgeContext mute setting via shared TTSService
+    client.post("/api/voice/settings", headers=headers, json={"muted": True})
+    client.post(
+        "/api/safety",
+        headers=headers,
+        json={"read_only_mode": False, "actions_enabled": True, "actor": "tim"},
+    )
+    prev = ctx.actions.preview(
+        action_name="voice_speak_text",
+        args={"text": "Muted check"},
+        actor_id="assistant",
+    )
+    exec_res = client.post(
+        f"/api/actions/{prev['approval_id']}/approve-execute",
+        headers=headers,
+        json={"approved_by": "tim"},
+    )
+    assert exec_res.status_code == 200
+    assert exec_res.json()["speech"]["status"] == "muted"
+    assert exec_res.json()["speech"]["played"] is False

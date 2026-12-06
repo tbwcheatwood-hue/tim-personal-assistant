@@ -18,6 +18,7 @@ from bridge.orchestrator.lm_studio_provider import LMStudioProvider
 from bridge.orchestrator.router import OrchestratorRouter
 from bridge.orchestrator.tools import ALLOWED_LLM_TOOLS, BridgeToolExecutor
 from bridge.policy import BridgeConfig, RuntimeSafetyState
+from bridge.version import get_version
 
 
 def _make_executor(tmp_path: Path, *, mode: str = "simulated") -> tuple[
@@ -218,10 +219,11 @@ async def test_lm_studio_provider_streams_and_executes_tool_call(tmp_path: Path)
                 "data: [DONE]\n\n"
             )
         else:
+            ver = get_version()
             sse = (
                 'data: {"choices":[{"delta":{"content":"Bridge version "}}]}\n\n'
-                'data: {"choices":[{"delta":{"content":"0.1.0"}}]}\n\n'
-                "data: [DONE]\n\n"
+                f'data: {{"choices":[{{"delta":{{"content":{ver!r}}}}}]}}\n\n'.replace("'", '"')
+                + "data: [DONE]\n\n"
             )
         return httpx.Response(200, text=sse, headers={"Content-Type": "text/event-stream"})
 
@@ -248,8 +250,8 @@ async def test_lm_studio_provider_streams_and_executes_tool_call(tmp_path: Path)
         "done",
     ]
     assert events[0]["name"] == "bridge_capabilities"
-    assert events[1]["result"]["version"] == "0.1.0"
-    assert events[-1]["messages"][-1]["content"] == "Bridge version 0.1.0"
+    assert events[1]["result"]["version"] == get_version()
+    assert events[-1]["messages"][-1]["content"] == f"Bridge version {get_version()}"
 
 
 @pytest.mark.asyncio
@@ -299,3 +301,48 @@ async def test_router_redacts_secrets_and_lists_models(tmp_path: Path) -> None:
     err_ev = next(e for e in events if e["type"] == "error")
     assert "secret-token-1234567890" not in err_ev["error"]
     assert "[REDACTED]" in err_ev["error"]
+
+
+@pytest.mark.asyncio
+async def test_gemini_provider_closes_stream_and_client_on_early_abort(
+    tmp_path: Path,
+) -> None:
+    """Regression test for AUD-P4-09: client and sync stream close on early consumer abort."""
+    executor, _, _, _ = _make_executor(tmp_path)
+    closed = {"stream": False, "client": False}
+
+    class _FakeStream:
+        def __iter__(self) -> _FakeStream:
+            return self
+
+        def __next__(self) -> object:
+            return SimpleNamespace(
+                event_type="step.delta",
+                delta=SimpleNamespace(type="text", text="partial chunk"),
+            )
+
+        def close(self) -> None:
+            closed["stream"] = True
+
+    class _FakeClient:
+        def __init__(self) -> None:
+            self.interactions = SimpleNamespace(create=lambda **_kw: _FakeStream())
+
+        def close(self) -> None:
+            closed["client"] = True
+
+    provider = GeminiProvider(executor, client_factory=lambda _k: _FakeClient())
+    with patch(
+        "bridge.orchestrator.gemini_provider.get_gemini_api_key",
+        return_value=("AIzaFakeKey0000000000000000000000", "env:GEMINI_API_KEY"),
+    ):
+        agen = provider.stream_turn(model="gemini-4-hydrogen", message="Hello")
+        first = await anext(agen)
+        assert first["type"] == "text_delta"
+        await agen.aclose()
+
+    import asyncio
+
+    await asyncio.sleep(0.05)
+    assert closed["client"] is True
+    assert closed["stream"] is True

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import importlib.util
 import io
-import os
 import shutil
 import uuid
 import wave
@@ -44,8 +43,6 @@ def detect_tts_engine(piper_model_path: Path | None = None) -> str:
         return "piper"
     if shutil.which("spd-say"):
         return "spd-say"
-    if os.name == "nt":
-        return "windows-sapi"
     return "unavailable"
 
 
@@ -63,6 +60,7 @@ class TTSService:
         self._player = player or AudioPlayer()
         self._synthesizer = synthesizer
         self._previews: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._spd_lock = asyncio.Lock()
         self._spd_proc: asyncio.subprocess.Process | None = None
         self._piper_voice: Any = None
         self._audit = get_audit_logger()
@@ -174,15 +172,17 @@ class TTSService:
 
         if engine == "spd-say":
             exe = shutil.which("spd-say") or "spd-say"
-            proc = await asyncio.create_subprocess_exec(
-                exe,
-                "--wait",
-                "--",
-                cleaned,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            self._spd_proc = proc
+            async with self._spd_lock:
+                await self._stop_spd_locked()
+                proc = await asyncio.create_subprocess_exec(
+                    exe,
+                    "--wait",
+                    "--",
+                    cleaned,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                self._spd_proc = proc
             try:
                 await asyncio.wait_for(proc.wait(), timeout=30.0)
                 ok = proc.returncode == 0
@@ -210,7 +210,9 @@ class TTSService:
                     "error": "TTS playback timed out",
                 }
             finally:
-                self._spd_proc = None
+                async with self._spd_lock:
+                    if self._spd_proc is proc:
+                        self._spd_proc = None
 
         return {
             "played": False,
@@ -238,17 +240,20 @@ class TTSService:
         res = await self.speak_text(entry["text"], consent_granted=True, muted=muted)
         return {"preview_id": preview_id, **res}
 
-    async def stop(self) -> dict[str, Any]:
-        """Immediately stop any active TTS playback."""
-        stopped_player = await self._player.stop()
+    async def _stop_spd_locked(self) -> bool:
         stopped_spd = False
         if self._spd_proc is not None and self._spd_proc.returncode is None:
-            self._spd_proc.terminate()
             try:
+                self._spd_proc.terminate()
                 await asyncio.wait_for(self._spd_proc.wait(), timeout=1.0)
+            except ProcessLookupError:
+                pass
             except TimeoutError:
-                self._spd_proc.kill()
-                await self._spd_proc.wait()
+                try:
+                    self._spd_proc.kill()
+                    await self._spd_proc.wait()
+                except ProcessLookupError:
+                    pass
             stopped_spd = True
         self._spd_proc = None
         spd_exe = shutil.which("spd-say")
@@ -264,5 +269,12 @@ class TTSService:
             except TimeoutError:
                 cancel_proc.kill()
                 await cancel_proc.wait()
+        return stopped_spd
+
+    async def stop(self) -> dict[str, Any]:
+        """Immediately stop any active TTS playback."""
+        stopped_player = await self._player.stop()
+        async with self._spd_lock:
+            stopped_spd = await self._stop_spd_locked()
         self._audit.record("voice.tts.stop", outcome="stopped")
         return {"stopped": True, "was_playing": bool(stopped_player or stopped_spd)}

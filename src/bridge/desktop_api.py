@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import hmac
 import json
 import os
@@ -67,18 +68,38 @@ class DesktopBridgeContext:
         self.safety_state = RuntimeSafetyState(base_config)
         self.registry = registry if registry is not None else create_default_registry()
         self.memory = MemoryService(base_config.memory_db_path)
-        actions_db_path = base_config.memory_db_path.parent / "actions.db"
-        self.actions = ControlledActionController(actions_db_path, config=base_config)
         self.stt = STTService(base_config)
         self.tts = TTSService(base_config)
         self.voice_muted = False
         self.tts_consent = False
+        self._loop: asyncio.AbstractEventLoop | None = None
+        actions_db_path = base_config.memory_db_path.parent / "actions.db"
+        self.actions = ControlledActionController(
+            actions_db_path,
+            config=base_config,
+            tts_runner=self._run_tts_from_action,
+        )
         self.router = router or OrchestratorRouter(
             base_config=base_config,
             safety_state=self.safety_state,
             registry=self.registry,
             memory=self.memory,
             actions=self.actions,
+            tts=self.tts,
+        )
+
+    def _run_tts_from_action(self, text: str) -> dict[str, Any]:
+        loop = self._loop
+        if loop is not None and loop.is_running():
+            fut = asyncio.run_coroutine_threadsafe(
+                self.tts.speak_text(text, consent_granted=True, muted=self.voice_muted),
+                loop,
+            )
+            return dict(fut.result(timeout=35.0))
+        return dict(
+            asyncio.run(
+                self.tts.speak_text(text, consent_granted=True, muted=self.voice_muted)
+            )
         )
 
     def effective_config(self) -> BridgeConfig:
@@ -216,7 +237,17 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
 
     async def list_actions(request: Request) -> Response:
         status_filter = request.query_params.get("status", "all").strip().lower()
-        allowed = {"all", "pending", "approved", "consumed", "rejected", "cancelled", "expired"}
+        allowed = {
+            "all",
+            "pending",
+            "approved",
+            "executing",
+            "consumed",
+            "failed",
+            "rejected",
+            "cancelled",
+            "expired",
+        }
         if status_filter not in allowed:
             return _json_response({"error": "Invalid action status filter"}, status_code=400)
         items = ctx.actions.list_approvals(status=status_filter)
@@ -266,15 +297,16 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
                 {"error": "Controlled actions are disabled"}, status_code=403
             )
 
+        ctx._loop = asyncio.get_running_loop()
         record = ctx.actions.get_approval(approval_id)
         if record is None:
             return _json_response(
                 {"error": f"Approval {approval_id!r} not found"}, status_code=404
             )
 
-        try:
+        def _approve_and_run() -> dict[str, Any]:
             approved = ctx.actions.approve(approval_id, approved_by=approved_by)
-            executed = ctx.actions.execute(
+            return ctx.actions.execute(
                 approval_id=approval_id,
                 token=approved["token"],
                 action_name=record["action_name"],
@@ -282,6 +314,9 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
                 actor_id=record["actor_id"],
                 idempotency_key=f"desktop-{approval_id}",
             )
+
+        try:
+            executed = await asyncio.to_thread(_approve_and_run)
             return _json_response(executed)
         except ActionDeniedError as exc:
             return _json_response({"error": redact_text(str(exc))}, status_code=403)
@@ -369,7 +404,7 @@ def create_desktop_app(ctx: DesktopBridgeContext) -> Starlette:
             body = await _read_bounded_json(request)
             preview_id = str(body.get("preview_id", ""))
             consent = body.get("consent_granted")
-            if consent is not True and not ctx.tts_consent:
+            if consent is False or (consent is not True and not ctx.tts_consent):
                 return _json_response(
                     {"error": "Explicit playback consent is required"}, status_code=403
                 )

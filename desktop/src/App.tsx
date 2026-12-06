@@ -116,6 +116,7 @@ export const App: React.FC = () => {
   }, [refreshModels, refreshQueue, refreshStatus, refreshVoice]);
 
   useEffect(() => {
+    let disposed = false;
     let unlistenChat: (() => void) | undefined;
     let unlistenLife: (() => void) | undefined;
 
@@ -172,7 +173,11 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlistenChat = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenChat = fn;
+        }
       });
 
     void bridgeApi
@@ -185,10 +190,15 @@ export const App: React.FC = () => {
         }
       })
       .then((fn) => {
-        unlistenLife = fn;
+        if (disposed) {
+          fn();
+        } else {
+          unlistenLife = fn;
+        }
       });
 
     return () => {
+      disposed = true;
       unlistenChat?.();
       unlistenLife?.();
     };

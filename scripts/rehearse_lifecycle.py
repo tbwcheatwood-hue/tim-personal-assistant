@@ -201,10 +201,10 @@ def main() -> int:
         # Rehearse Upgrade -> Rollback -> Post-Rollback Functional Check -> Uninstall
         upgrade_src = rehearsal_root / "upgrade_src"
         shutil.copytree(shipped_dir, upgrade_src)
-        (upgrade_src / "VERSION").write_text("0.1.1-rehearsal\n", encoding="utf-8")
+        (upgrade_src / "VERSION").write_text(f"{version}-rehearsal\n", encoding="utf-8")
         pyp = (upgrade_src / "pyproject.toml").read_text(encoding="utf-8")
         (upgrade_src / "pyproject.toml").write_text(
-            pyp.replace('version = "0.1.0"', 'version = "0.1.1rc0"'), encoding="utf-8"
+            pyp.replace(f'version = "{version}"', 'version = "0.2.1rc0"'), encoding="utf-8"
         )
         run(
             [
@@ -230,7 +230,7 @@ def main() -> int:
             env=env,
         ).strip()
 
-        # Rollback to qualified 0.1.0 archive
+        # Rollback to qualified archive
         run(
             [
                 "uv",

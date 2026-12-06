@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "tim-mcp-bridge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hardened local Gemini CLI + LM Studio + MCP bridge with read-only adapters, approval-gated shared memory, and observability dashboard"
 readme = "docs/architecture.md"
 requires-python = ">=3.12"

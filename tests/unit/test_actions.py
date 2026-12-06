@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from threading import Barrier
 from unittest.mock import patch
 
 import pytest
@@ -285,3 +287,94 @@ def test_preview_cannot_execute_without_separate_approval_and_reject_requires_ac
         ctrl.reject(prev["approval_id"], actor_id="   ")
     with pytest.raises(PolicyViolationError, match="actor_id is required"):
         ctrl.cancel(prev["approval_id"], actor_id="")
+
+
+def test_execute_atomic_claim_and_failed_state_on_error(tmp_path: Path) -> None:
+    """Regression test for AUD-P4-03: concurrent execute runs once and errors mark failed."""
+    db = tmp_path / "actions.db"
+    cfg = BridgeConfig(
+        mode="live",
+        read_only_mode=False,
+        actions_enabled=True,
+        kill_switch=False,
+        homelab_config_path=tmp_path / "homelab.json",
+    )
+    cfg.homelab_config_path.write_text(
+        '{"services":{"demo":{"kind":"systemd","unit_name":"demo.service","allow_restart":true}}}',
+        encoding="utf-8",
+    )
+    calls = 0
+
+    def _flaky_runner(_argv: list[str], _timeout: float) -> tuple[int, str, str]:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise OSError("systemctl failed")
+        return (0, "ok", "")
+
+    ctrl = ControlledActionController(
+        db, config=cfg, hmac_secret=b"k" * 32, command_runner=_flaky_runner
+    )
+    with patch("bridge.actions.shutil.which", return_value="/usr/bin/systemctl"):
+        p1 = ctrl.preview(
+            action_name="homelab_restart_service",
+            args={"service_name": "demo"},
+            actor_id="tim",
+        )
+        a1 = ctrl.approve(p1["approval_id"], approved_by="tim")
+        with pytest.raises(ActionDeniedError, match="Action execution failed"):
+            ctrl.execute(
+                approval_id=p1["approval_id"],
+                token=a1["token"],
+                action_name="homelab_restart_service",
+                args={"service_name": "demo"},
+                actor_id="tim",
+                idempotency_key="fail-key-1",
+            )
+        row = ctrl.get_approval(p1["approval_id"])
+        assert row is not None and row["status"] == "failed"
+
+        # Replay of failed approval is denied cleanly
+        with pytest.raises(ActionDeniedError, match="is failed and cannot be replayed"):
+            ctrl.execute(
+                approval_id=p1["approval_id"],
+                token=a1["token"],
+                action_name="homelab_restart_service",
+                args={"service_name": "demo"},
+                actor_id="tim",
+                idempotency_key="fail-key-2",
+            )
+
+        # Concurrent execute of one approved token executes at most once
+        p2 = ctrl.preview(
+            action_name="homelab_restart_service",
+            args={"service_name": "demo"},
+            actor_id="tim",
+        )
+        a2 = ctrl.approve(p2["approval_id"], approved_by="tim")
+        barrier = Barrier(2)
+
+        def _worker(idem: str) -> dict[str, object]:
+            barrier.wait(timeout=2.0)
+            return ctrl.execute(
+                approval_id=p2["approval_id"],
+                token=a2["token"],
+                action_name="homelab_restart_service",
+                args={"service_name": "demo"},
+                actor_id="tim",
+                idempotency_key=idem,
+            )
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            f1 = pool.submit(_worker, "race-key-1")
+            f2 = pool.submit(_worker, "race-key-2")
+            outcomes: list[object] = []
+            for fut in (f1, f2):
+                try:
+                    outcomes.append(fut.result(timeout=5.0))
+                except ActionDeniedError as exc:
+                    outcomes.append(exc)
+        ok_count = sum(isinstance(x, dict) and x.get("executed") is True for x in outcomes)
+        denied_count = sum(isinstance(x, ActionDeniedError) for x in outcomes)
+        assert ok_count == 1 and denied_count == 1
+        assert calls == 2
