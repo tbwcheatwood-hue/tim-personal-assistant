@@ -107,7 +107,7 @@ class UserSettings(BaseModel):
     kayock_voice_enabled: bool = True
     kayock_voice_mode: Literal["openai_adapter", "native"] = "openai_adapter"
     kayock_voice_base_url: str = DEFAULT_KAYOCK_VOICE_URL
-    kayock_voice_default_voice: str = "picard"
+    kayock_voice_default_voice: str = "father_fox"
     kayock_voice_speed: float = Field(default=1.0, ge=0.5, le=2.0)
     kayock_voice_volume: float = Field(default=1.0, ge=0.0, le=1.0)
     kayock_voice_output_device: str | None = None

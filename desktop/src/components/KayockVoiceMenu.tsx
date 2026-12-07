@@ -32,7 +32,7 @@ export const KayockVoiceMenu: React.FC<KayockVoiceMenuProps> = React.memo(
       settings?.kayock_voice_base_url ?? "http://127.0.0.1:8768"
     );
     const [defaultVoice, setDefaultVoice] = useState(
-      settings?.kayock_voice_default_voice ?? "picard"
+      settings?.kayock_voice_default_voice ?? "father_fox"
     );
     const [speed, setSpeed] = useState(settings?.kayock_voice_speed ?? 1.0);
     const [volume, setVolume] = useState(settings?.kayock_voice_volume ?? 1.0);
@@ -56,7 +56,7 @@ export const KayockVoiceMenu: React.FC<KayockVoiceMenuProps> = React.memo(
       setEnabled(settings.kayock_voice_enabled ?? true);
       setMode(settings.kayock_voice_mode ?? "openai_adapter");
       setBaseUrl(settings.kayock_voice_base_url ?? "http://127.0.0.1:8768");
-      setDefaultVoice(settings.kayock_voice_default_voice ?? "picard");
+      setDefaultVoice(settings.kayock_voice_default_voice ?? "father_fox");
       setSpeed(settings.kayock_voice_speed ?? 1.0);
       setVolume(settings.kayock_voice_volume ?? 1.0);
       setOutputDevice(settings.kayock_voice_output_device ?? "");
@@ -128,14 +128,22 @@ export const KayockVoiceMenu: React.FC<KayockVoiceMenuProps> = React.memo(
           consentGranted: requirePreview ? false : Boolean(voiceStatus?.tts_consent)
         });
         if ("preview_id" in res && res.preview_id && !("played" in res)) {
-          await chatStore.previewSpeech(res.text);
-          setLocalMessage(`Preview ready (${defaultVoice}) — approve playback below.`);
+          chatStore.stagePreview(res);
+          if (voiceStatus?.muted) {
+            setLocalError("Audio is currently muted — unmute Audio below before playing.");
+          } else {
+            setLocalMessage(`Preview ready (${defaultVoice}) — approve playback below.`);
+          }
         } else if ("played" in res) {
-          setLocalMessage(
-            res.played
-              ? `Played voice test (${defaultVoice}).`
-              : `Playback unavailable: ${res.error ?? res.status}`
-          );
+          if (res.played) {
+            setLocalMessage(`Played voice test (${res.voice ?? defaultVoice}).`);
+          } else {
+            setLocalError(
+              res.status === "muted"
+                ? "Audio is currently muted — unmute Audio below to hear playback."
+                : `Playback unavailable: ${res.error ?? res.status}`
+            );
+          }
         }
       } catch (err) {
         setLocalError(err instanceof Error ? err.message : String(err));
@@ -360,7 +368,24 @@ export const KayockVoiceMenu: React.FC<KayockVoiceMenuProps> = React.memo(
                   <button
                     type="button"
                     className="btn btn-sm btn-success"
-                    onClick={() => void chatStore.playPreview(ttsPreview.preview_id)}
+                    onClick={() => {
+                      void (async () => {
+                        setLocalError(null);
+                        setLocalMessage(null);
+                        const res = await chatStore.playPreview(ttsPreview.preview_id);
+                        if (res) {
+                          if (res.played) {
+                            setLocalMessage(`Played voice test (${res.voice ?? defaultVoice}).`);
+                          } else {
+                            setLocalError(
+                              res.status === "muted"
+                                ? "Audio is currently muted — unmute Audio below to hear playback."
+                                : `Playback unavailable: ${res.error ?? res.status}`
+                            );
+                          }
+                        }
+                      })();
+                    }}
                   >
                     Play Preview
                   </button>

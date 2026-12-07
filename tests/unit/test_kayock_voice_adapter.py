@@ -291,3 +291,46 @@ def test_kayock_voice_desktop_api_preview_first_and_kill_switch(tmp_path: Path) 
     # Adapter registry can independently remove kayock-voice
     reg = create_default_registry(disabled={"kayock-voice"})
     assert reg.has("kayock-voice") is False
+
+
+@pytest.mark.asyncio
+async def test_kayock_voice_piper_missing_falls_back_to_kokoro_profile(tmp_path: Path) -> None:
+    wav_payload = _sample_wav_bytes()
+    requested_voices: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/audio/speech":
+            body = json.loads(request.content.decode("utf-8"))
+            voice_id = str(body.get("voice", ""))
+            requested_voices.append(voice_id)
+            if voice_id == "picard":
+                return httpx.Response(
+                    502,
+                    json={
+                        "error": {
+                            "message": "Piper Python missing: /opt/kayock-voice/piper/.venv/bin/python",
+                            "type": "server_error",
+                            "code": 502,
+                        }
+                    },
+                )
+            if voice_id == "father_fox":
+                return httpx.Response(200, content=wav_payload)
+        return httpx.Response(404)
+
+    cfg = _make_config(tmp_path, kayock_voice_mode="openai_adapter")
+    adapter = KayockVoiceAdapter(
+        cfg,
+        client_factory=lambda: httpx.AsyncClient(
+            transport=httpx.MockTransport(handler), follow_redirects=False, trust_env=False
+        ),
+    )
+
+    audio, meta = await adapter.synthesize_wav(
+        "Fallback verification.", voice="picard", consent_granted=True
+    )
+    assert requested_voices == ["picard", "father_fox"]
+    assert audio == wav_payload
+    assert meta["status"] == "ok"
+    assert meta["voice"] == "father_fox"
+    assert meta["fallback_from_voice"] == "picard"

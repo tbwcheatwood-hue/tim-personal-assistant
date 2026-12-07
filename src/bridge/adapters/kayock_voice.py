@@ -27,6 +27,7 @@ from bridge.voice.tts import validate_tts_text
 MAX_VOICES = 200
 MAX_AUDIO_RESPONSE_BYTES = 10 * 1024 * 1024  # 10 MiB
 VOICE_ID_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
+DEFAULT_KOKORO_FALLBACK_VOICE = "father_fox"
 PIPER_TREK_IDS = frozenset({"data", "picard", "federation_computer"})
 NATIVE_PROFILE_IDS = frozenset(
     {"father_fox", "eve", "fenrir", "onyx", "fable", "daniel", "george"}
@@ -46,7 +47,7 @@ ADAPTER_METADATA = {
 }
 
 
-def validate_voice_id(voice: str | None, fallback: str = "picard") -> str:
+def validate_voice_id(voice: str | None, fallback: str = DEFAULT_KOKORO_FALLBACK_VOICE) -> str:
     """Validate Kayock Voice identifier against safe character bounds."""
     candidate = (voice if voice is not None else fallback).strip()
     if not candidate:
@@ -663,72 +664,41 @@ class KayockVoiceAdapter:
             "error": None,
         }
 
-    async def synthesize_wav(
-        self,
-        text: str,
-        *,
-        voice: str | None = None,
-        speed: float | None = None,
-        consent_granted: bool = False,
-        mode_override: str | None = None,
-        base_url_override: str | None = None,
-    ) -> tuple[bytes | None, dict[str, Any]]:
-        """Synthesize WAV audio via Kayock Voice ONLY with explicit consent."""
-        if not consent_granted:
-            self._audit.record("adapter.kayock_voice.synthesize", outcome="denied_no_consent")
-            raise PolicyViolationError(
-                "Explicit playback consent is required before Kayock Voice synthesis"
-            )
-
-        cleaned_text = validate_tts_text(text)
-        selected_voice = validate_voice_id(voice, self._config.kayock_voice_default_voice)
-        selected_speed = float(speed if speed is not None else self._config.kayock_voice_speed)
-        if not (0.5 <= selected_speed <= 2.0):
-            raise PolicyViolationError("Speech speed must be between 0.5 and 2.0")
-
-        mode, base = self._resolve_target(mode_override, base_url_override)
-
-        if self._config.mode == "simulated":
-            self._audit.record(
-                "adapter.kayock_voice.synthesize",
-                outcome="simulated",
-                details={"voice": selected_voice, "char_count": len(cleaned_text)},
-            )
-            return _make_wav_silence_bytes(), {
-                "status": "simulated",
-                "engine": "kayock-voice",
-                "mode": mode,
-                "voice": selected_voice,
-                "speed": selected_speed,
-                "simulated": True,
-                "latency_ms": 0.0,
-                "error": None,
-            }
-
+    def _build_speech_request(
+        self, mode: str, base: str, cleaned_text: str, selected_voice: str, selected_speed: float
+    ) -> tuple[str, dict[str, Any]]:
         if mode == "openai_adapter":
-            url = f"{base}/v1/audio/speech"
-            body: dict[str, Any] = {
+            return f"{base}/v1/audio/speech", {
                 "model": "tts-1",
                 "input": cleaned_text,
                 "voice": selected_voice,
                 "response_format": "wav",
                 "speed": selected_speed,
             }
-        else:
-            url = f"{base}/speak"
-            if selected_voice in NATIVE_PROFILE_IDS:
-                body = {
-                    "text": cleaned_text,
-                    "profile": selected_voice,
-                    "speed": selected_speed,
-                }
-            else:
-                body = {
-                    "text": cleaned_text,
-                    "voice": selected_voice,
-                    "speed": selected_speed,
-                }
+        if selected_voice in NATIVE_PROFILE_IDS:
+            return f"{base}/speak", {
+                "text": cleaned_text,
+                "profile": selected_voice,
+                "speed": selected_speed,
+            }
+        return f"{base}/speak", {
+            "text": cleaned_text,
+            "voice": selected_voice,
+            "speed": selected_speed,
+        }
 
+    async def _post_synthesize_wav(
+        self,
+        *,
+        mode: str,
+        base: str,
+        cleaned_text: str,
+        selected_voice: str,
+        selected_speed: float,
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        url, body = self._build_speech_request(
+            mode, base, cleaned_text, selected_voice, selected_speed
+        )
         synth_timeout = max(10.0, min(self._config.timeout_seconds * 10.0, 60.0))
         started = time.monotonic()
         try:
@@ -807,16 +777,6 @@ class KayockVoiceAdapter:
             }
 
         latency_ms = round((time.monotonic() - started) * 1000.0, 2)
-        self._audit.record(
-            "adapter.kayock_voice.synthesize",
-            outcome="ok",
-            details={
-                "mode": mode,
-                "voice": selected_voice,
-                "bytes": len(audio),
-                "latency_ms": latency_ms,
-            },
-        )
         return audio, {
             "status": "ok",
             "engine": "kayock-voice",
@@ -827,3 +787,90 @@ class KayockVoiceAdapter:
             "latency_ms": latency_ms,
             "error": None,
         }
+
+    async def synthesize_wav(
+        self,
+        text: str,
+        *,
+        voice: str | None = None,
+        speed: float | None = None,
+        consent_granted: bool = False,
+        mode_override: str | None = None,
+        base_url_override: str | None = None,
+    ) -> tuple[bytes | None, dict[str, Any]]:
+        """Synthesize WAV audio via Kayock Voice ONLY with explicit consent."""
+        if not consent_granted:
+            self._audit.record("adapter.kayock_voice.synthesize", outcome="denied_no_consent")
+            raise PolicyViolationError(
+                "Explicit playback consent is required before Kayock Voice synthesis"
+            )
+
+        cleaned_text = validate_tts_text(text)
+        selected_voice = validate_voice_id(voice, self._config.kayock_voice_default_voice)
+        selected_speed = float(speed if speed is not None else self._config.kayock_voice_speed)
+        if not (0.5 <= selected_speed <= 2.0):
+            raise PolicyViolationError("Speech speed must be between 0.5 and 2.0")
+
+        mode, base = self._resolve_target(mode_override, base_url_override)
+
+        if self._config.mode == "simulated":
+            self._audit.record(
+                "adapter.kayock_voice.synthesize",
+                outcome="simulated",
+                details={"voice": selected_voice, "char_count": len(cleaned_text)},
+            )
+            return _make_wav_silence_bytes(), {
+                "status": "simulated",
+                "engine": "kayock-voice",
+                "mode": mode,
+                "voice": selected_voice,
+                "speed": selected_speed,
+                "simulated": True,
+                "latency_ms": 0.0,
+                "error": None,
+            }
+
+        audio, meta = await self._post_synthesize_wav(
+            mode=mode,
+            base=base,
+            cleaned_text=cleaned_text,
+            selected_voice=selected_voice,
+            selected_speed=selected_speed,
+        )
+        fallback_from: str | None = None
+        if (
+            audio is None
+            and selected_voice in PIPER_TREK_IDS
+            and selected_voice != DEFAULT_KOKORO_FALLBACK_VOICE
+            and meta.get("status") == "unavailable"
+            and "piper" in str(meta.get("error") or "").lower()
+        ):
+            retry_audio, retry_meta = await self._post_synthesize_wav(
+                mode=mode,
+                base=base,
+                cleaned_text=cleaned_text,
+                selected_voice=DEFAULT_KOKORO_FALLBACK_VOICE,
+                selected_speed=selected_speed,
+            )
+            if retry_audio is not None:
+                fallback_from = selected_voice
+                audio = retry_audio
+                meta = {**retry_meta, "fallback_from_voice": selected_voice}
+
+        if audio is None:
+            return None, meta
+
+        audit_details: dict[str, Any] = {
+            "mode": mode,
+            "voice": meta["voice"],
+            "bytes": len(audio),
+            "latency_ms": meta["latency_ms"],
+        }
+        if fallback_from is not None:
+            audit_details["fallback_from_voice"] = fallback_from
+        self._audit.record(
+            "adapter.kayock_voice.synthesize",
+            outcome="ok",
+            details=audit_details,
+        )
+        return audio, meta

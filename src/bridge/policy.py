@@ -276,7 +276,7 @@ class BridgeConfig:
     kayock_voice_enabled: bool = True
     kayock_voice_mode: str = "openai_adapter"
     kayock_voice_base_url: str = DEFAULT_KAYOCK_VOICE_URL
-    kayock_voice_default_voice: str = "picard"
+    kayock_voice_default_voice: str = "father_fox"
     kayock_voice_speed: float = 1.0
     kayock_voice_volume: float = 1.0
     kayock_voice_output_device: str | None = None
@@ -341,7 +341,7 @@ class BridgeConfig:
             "kayock_voice_base_url",
             validate_kayock_voice_url(self.kayock_voice_base_url),
         )
-        kv_voice = (self.kayock_voice_default_voice or "picard").strip()
+        kv_voice = (self.kayock_voice_default_voice or "father_fox").strip()
         if not re.fullmatch(r"^[a-zA-Z0-9._-]{1,64}$", kv_voice):
             raise PolicyViolationError("Invalid kayock_voice_default_voice identifier")
         object.__setattr__(self, "kayock_voice_default_voice", kv_voice)

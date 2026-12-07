@@ -19,7 +19,7 @@ export const VoiceBar: React.FC<VoiceBarProps> = React.memo(({ sttHotkey = "Ctrl
   const lastTranscript = useChatSelector((s) => s.lastTranscript);
   const kvStatus = useKayockVoiceSelector((s) => s.status);
   const defaultVoice = useSettingsSelector(
-    (s) => s.settingsData?.settings.kayock_voice_default_voice ?? "picard"
+    (s) => s.settingsData?.settings.kayock_voice_default_voice ?? "father_fox"
   );
 
   const [autoSubmitVoice, setAutoSubmitVoice] = useState(false);

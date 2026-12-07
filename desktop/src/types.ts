@@ -335,6 +335,7 @@ export interface VoiceTTSPlayResult {
   played: boolean;
   status: string;
   engine?: string;
+  voice?: string | null;
   error?: string | null;
 }
 

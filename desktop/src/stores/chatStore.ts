@@ -11,6 +11,7 @@ import type {
   ProviderId,
   RoutingMode,
   VoiceStatus,
+  VoiceTTSPlayResult,
   VoiceTTSPreview
 } from "../types";
 import { approvalStore } from "./approvalStore";
@@ -601,7 +602,20 @@ export const chatStore = {
       if (reqPreview) {
         void this.previewSpeech(replyText);
       } else if (state.voiceStatus?.tts_consent) {
-        void bridgeApi.kayockVoicePreviewSpeak({ text: replyText, consentGranted: true });
+        void bridgeApi
+          .kayockVoicePreviewSpeak({ text: replyText, consentGranted: true })
+          .then((res) => {
+            if ("played" in res && !res.played) {
+              telemetryStore.setErrorBanner(
+                res.status === "muted"
+                  ? "Audio is muted. Unmute Voice Mute to hear playback."
+                  : res.error ?? "Voice playback unavailable."
+              );
+            }
+          })
+          .catch((err) => {
+            telemetryStore.setErrorBanner(err instanceof Error ? err.message : String(err));
+          });
       }
     }
   },
@@ -644,6 +658,10 @@ export const chatStore = {
     }
   },
 
+  stagePreview(preview: VoiceTTSPreview): void {
+    updateState({ ttsPreview: preview });
+  },
+
   async previewSpeech(text: string): Promise<void> {
     telemetryStore.setErrorBanner(null);
     try {
@@ -654,13 +672,25 @@ export const chatStore = {
     }
   },
 
-  async playPreview(previewId: string): Promise<void> {
+  async playPreview(previewId: string): Promise<VoiceTTSPlayResult | null> {
     telemetryStore.setErrorBanner(null);
+    updateState({ ttsPlaying: true });
     try {
-      updateState({ ttsPlaying: true });
-      await bridgeApi.voiceTtsPlay(previewId, true);
+      const res = await bridgeApi.voiceTtsPlay(previewId, true);
+      if (!res.played) {
+        telemetryStore.setErrorBanner(
+          res.status === "muted"
+            ? "Audio is muted. Unmute Voice Mute to hear playback."
+            : res.error ?? "Audio playback unavailable."
+        );
+      } else {
+        updateState({ ttsPreview: null });
+      }
+      return res;
     } catch (err) {
       telemetryStore.setErrorBanner(err instanceof Error ? err.message : String(err));
+      return null;
+    } finally {
       updateState({ ttsPlaying: false });
     }
   },

@@ -40,11 +40,19 @@ export const DailyBriefingCard: React.FC = React.memo(() => {
         setTtsPreview(preview);
       } else {
         setSpeaking(true);
-        await bridgeApi.kayockVoicePreviewSpeak({
+        const res = await bridgeApi.kayockVoicePreviewSpeak({
           text: briefing.speech_text,
           consentGranted: true
         });
-        setSpeechNotice("Briefing playback triggered via Kayock Voice.");
+        if ("played" in res && !res.played) {
+          setSpeechError(
+            res.status === "muted"
+              ? "Audio is currently muted."
+              : res.error ?? "Voice playback failed."
+          );
+        } else {
+          setSpeechNotice("Briefing playback triggered via Kayock Voice.");
+        }
       }
     } catch (err) {
       setSpeechError(err instanceof Error ? err.message : String(err));
@@ -58,9 +66,17 @@ export const DailyBriefingCard: React.FC = React.memo(() => {
     setSpeaking(true);
     setSpeechError(null);
     try {
-      await bridgeApi.voiceTtsPlay(ttsPreview.preview_id, true);
-      setSpeechNotice("Briefing spoken via Kayock Voice.");
-      setTtsPreview(null);
+      const res = await bridgeApi.voiceTtsPlay(ttsPreview.preview_id, true);
+      if (!res.played) {
+        setSpeechError(
+          res.status === "muted"
+            ? "Audio is currently muted."
+            : res.error ?? "Voice playback failed."
+        );
+      } else {
+        setSpeechNotice("Briefing spoken via Kayock Voice.");
+        setTtsPreview(null);
+      }
     } catch (err) {
       setSpeechError(err instanceof Error ? err.message : String(err));
     } finally {

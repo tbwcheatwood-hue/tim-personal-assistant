@@ -363,3 +363,173 @@ def test_detect_tts_engine_honors_preferred_engine(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr("bridge.voice.tts.shutil.which", lambda name: "/usr/bin/spd-say")
     assert detect_tts_engine(None, preferred_engine="spd-say") == "spd-say"
     assert detect_tts_engine(None, preferred_engine="piper") == "unavailable"
+
+
+@pytest.mark.asyncio
+async def test_audio_player_pipewire_target_device_and_stderr(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bridge.voice.audio import AudioPlayer
+
+    captured_argv: list[tuple[object, ...]] = []
+
+    class _FakeProc:
+        def __init__(self, rc: int, err: bytes) -> None:
+            self.returncode: int | None = rc
+            self._err = err
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            _ = input
+            return b"", self._err
+
+        def terminate(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return int(self.returncode or 0)
+
+    async def _fake_exec(*args: object, **_kwargs: object) -> _FakeProc:
+        captured_argv.append(args)
+        rc = 0 if len(captured_argv) == 1 else 1
+        err = b"" if rc == 0 else b"pw-play: invalid target sink"
+        return _FakeProc(rc, err)
+
+    monkeypatch.setattr("bridge.voice.audio.detect_playback_backend", lambda: "pipewire")
+    monkeypatch.setattr("bridge.voice.audio.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr("bridge.voice.audio.asyncio.create_subprocess_exec", _fake_exec)
+
+    player = AudioPlayer()
+    wav = pcm_to_wav_bytes(_pcm_tone(800))
+
+    ok = await player.play_wav(wav, device="63")
+    assert ok == {"played": True, "backend": "pipewire", "error": None}
+    assert captured_argv[0] == ("/usr/bin/pw-play", "--target", "63", "-")
+
+    fail = await player.play_wav(wav, device="999")
+    assert fail["played"] is False
+    assert "pw-play: invalid target sink" in str(fail["error"])
+
+
+def test_list_output_devices_pipewire_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    from bridge.voice.audio import list_output_devices
+
+    wpctl_stdout = """PipeWire 'pipewire-0' [1.6.2]
+Audio
+ ├─ Devices:
+ │      56. USB Audio                           [alsa]
+ ├─ Sinks:
+ │  *   37. Radeon High Definition Audio Controller Digital Stereo (HDMI) [vol: 1.00]
+ │      63. USB Audio Speakers                  [vol: 1.00]
+ ├─ Sources:
+ │      66. USB Audio Microphone                [vol: 1.00]
+Video
+"""
+    monkeypatch.setattr("bridge.voice.audio._load_sounddevice", lambda: None)
+    monkeypatch.setattr("bridge.voice.audio.shutil.which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        "bridge.voice.audio.subprocess.run",
+        lambda *_a, **_kw: SimpleNamespace(returncode=0, stdout=wpctl_stdout, stderr=""),
+    )
+
+    devices = list_output_devices()
+    assert devices == [
+        {
+            "id": "37",
+            "name": "Radeon High Definition Audio Controller Digital Stereo (HDMI)",
+            "channels": 2,
+            "is_default": True,
+        },
+        {
+            "id": "63",
+            "name": "USB Audio Speakers",
+            "channels": 2,
+            "is_default": False,
+        },
+    ]
+
+
+def test_normalize_wav_for_playback_resamples_upmixes_and_pads() -> None:
+    import wave
+    from bridge.voice.audio import normalize_wav_for_playback
+
+    raw_24k = pcm_to_wav_bytes(_pcm_tone(2400, amplitude=6000), sample_rate=24000)
+    normalized = normalize_wav_for_playback(raw_24k, target_rate=48000, lead_in_ms=500)
+
+    with wave.open(io.BytesIO(normalized), "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 48000
+        total_frames = wf.getnframes()
+        # 500ms at 48kHz = 24000 frames; 100ms 24kHz resampled to 48kHz = 4800 frames
+        assert total_frames == 28800
+        pcm = array.array("h")
+        pcm.frombytes(wf.readframes(total_frames))
+
+    lead_samples = pcm[: 24000 * 2]
+    assert all(s == 0 for s in lead_samples)
+    body_samples = pcm[24000 * 2 :]
+    assert len(body_samples) == 4800 * 2
+    assert any(s != 0 for s in body_samples)
+    for i in range(0, len(body_samples), 2):
+        assert body_samples[i] == body_samples[i + 1]
+
+    # Non-WAV input returns untouched without crashing
+    garbage = b"not-a-wav-payload"
+    assert normalize_wav_for_playback(garbage) == garbage
+
+
+@pytest.mark.asyncio
+async def test_detect_playback_backend_prefers_paplay_on_linux(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import wave
+    from bridge.voice.audio import AudioPlayer, detect_playback_backend
+
+    monkeypatch.setattr("bridge.voice.audio.os.name", "posix")
+    monkeypatch.setattr(
+        "bridge.voice.audio.shutil.which",
+        lambda name: f"/usr/bin/{name}" if name in {"paplay", "pw-play", "aplay"} else None,
+    )
+    assert detect_playback_backend() == "pulseaudio"
+
+    captured_calls: list[tuple[tuple[object, ...], bytes]] = []
+
+    class _FakeProc:
+        def __init__(self) -> None:
+            self.returncode: int | None = 0
+
+        async def communicate(self, input: bytes | None = None) -> tuple[bytes, bytes]:
+            captured_calls.append((captured_calls_argv[-1], input or b""))
+            return b"", b""
+
+        def terminate(self) -> None:
+            pass
+
+        async def wait(self) -> int:
+            return 0
+
+    captured_calls_argv: list[tuple[object, ...]] = []
+
+    async def _fake_exec(*args: object, **_kwargs: object) -> _FakeProc:
+        captured_calls_argv.append(args)
+        return _FakeProc()
+
+    monkeypatch.setattr("bridge.voice.audio.asyncio.create_subprocess_exec", _fake_exec)
+
+    player = AudioPlayer()
+    raw_24k = pcm_to_wav_bytes(_pcm_tone(1200), sample_rate=24000)
+    res = await player.play_wav(raw_24k, device="63")
+    assert res == {"played": True, "backend": "pulseaudio", "error": None}
+    assert captured_calls_argv[0] == ("/usr/bin/paplay", "--device=63")
+
+    with wave.open(io.BytesIO(captured_calls[0][1]), "rb") as wf:
+        assert wf.getnchannels() == 2
+        assert wf.getsampwidth() == 2
+        assert wf.getframerate() == 48000
+
+    # Falls back to pw-play when paplay is absent
+    monkeypatch.setattr(
+        "bridge.voice.audio.shutil.which",
+        lambda name: "/usr/bin/pw-play" if name == "pw-play" else None,
+    )
+    assert detect_playback_backend() == "pipewire"

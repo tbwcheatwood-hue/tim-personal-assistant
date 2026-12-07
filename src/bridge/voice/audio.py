@@ -9,7 +9,10 @@ import io
 import logging
 import math
 import os
+import re
 import shutil
+import subprocess
+import sys
 import threading
 import wave
 from typing import Any
@@ -20,6 +23,81 @@ _LOG = logging.getLogger(__name__)
 SAMPLE_RATE = 16000
 SAMPLE_WIDTH_BYTES = 2
 MAX_AUDIO_BYTES = 5 * 1024 * 1024
+DEFAULT_PLAYBACK_SAMPLE_RATE = 48000
+DEFAULT_LEAD_IN_MS = 500
+_SAFE_DEVICE_ID_RE = re.compile(r"^[a-zA-Z0-9._:@/-]{1,64}$")
+_PIPEWIRE_SINK_RE = re.compile(r"^\s*(\*)?\s*(\d+)\.\s+(.+?)(?:\s+\[vol:[^\]]*\])?\s*$")
+
+
+def _sanitize_device_target(device: str | None) -> str | None:
+    if device is None:
+        return None
+    cleaned = str(device).strip()
+    if not cleaned or cleaned.startswith("-"):
+        return None
+    if not _SAFE_DEVICE_ID_RE.fullmatch(cleaned):
+        return None
+    return cleaned
+
+
+def _list_pipewire_output_devices() -> list[dict[str, Any]]:
+    """Query PipeWire sinks via wpctl when sounddevice is unavailable."""
+    wpctl = shutil.which("wpctl")
+    if not wpctl:
+        return []
+    try:
+        proc = subprocess.run(
+            [wpctl, "status"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        _LOG.debug("wpctl status failed: %s", exc)
+        return []
+    if proc.returncode != 0:
+        return []
+
+    out: list[dict[str, Any]] = []
+    in_audio = False
+    in_sinks = False
+    for raw_line in proc.stdout.splitlines():
+        stripped = raw_line.strip()
+        if stripped == "Audio":
+            in_audio = True
+            in_sinks = False
+            continue
+        if in_audio and stripped in {"Video", "Settings"}:
+            break
+        if not in_audio:
+            continue
+        cleaned = raw_line.replace("│", " ").replace("├─", " ").replace("└─", " ")
+        if "Sinks:" in cleaned:
+            in_sinks = True
+            continue
+        if in_sinks and any(
+            hdr in cleaned for hdr in ("Sources:", "Filters:", "Streams:", "Devices:", "Endpoints:")
+        ):
+            in_sinks = False
+            continue
+        if not in_sinks:
+            continue
+        match = _PIPEWIRE_SINK_RE.match(cleaned)
+        if not match:
+            continue
+        is_default = bool(match.group(1))
+        sink_id = match.group(2)
+        name = match.group(3).strip()[:120]
+        out.append(
+            {
+                "id": sink_id,
+                "name": name,
+                "channels": 2,
+                "is_default": is_default,
+            }
+        )
+    return out[:32]
 
 
 def _load_sounddevice() -> Any | None:
@@ -83,7 +161,7 @@ def list_output_devices() -> list[dict[str, Any]]:
     """Return bounded metadata of available audio output devices without crashing."""
     sd = _load_sounddevice()
     if sd is None:
-        return []
+        return _list_pipewire_output_devices()
     out: list[dict[str, Any]] = []
     try:
         devices = sd.query_devices()
@@ -107,7 +185,111 @@ def list_output_devices() -> list[dict[str, Any]]:
                 )
     except (OSError, RuntimeError, ValueError) as exc:
         _LOG.debug("sounddevice output device enumeration failed: %s", exc)
+    return out or _list_pipewire_output_devices()
+
+
+def _resample_mono_linear(
+    samples: array.array, src_rate: int, target_rate: int
+) -> array.array:
+    """Resample 16-bit signed mono samples via linear interpolation."""
+    src_n = len(samples)
+    if src_n == 0 or src_rate == target_rate:
+        return samples
+    if src_n == 1:
+        dst_n = max(1, int(round(target_rate / src_rate)))
+        return array.array("h", [samples[0]] * dst_n)
+    dst_n = max(1, int(round(src_n * target_rate / src_rate)))
+    step = src_rate / target_rate
+    last_idx = src_n - 1
+    out = array.array("h")
+    out_append = out.append
+    for i in range(dst_n):
+        pos = i * step
+        idx0 = int(pos)
+        if idx0 >= last_idx:
+            out_append(samples[last_idx])
+        else:
+            frac = pos - idx0
+            s0 = samples[idx0]
+            s1 = samples[idx0 + 1]
+            val = int(round(s0 + (s1 - s0) * frac))
+            if val > 32767:
+                val = 32767
+            elif val < -32768:
+                val = -32768
+            out_append(val)
     return out
+
+
+def normalize_wav_for_playback(
+    wav_bytes: bytes,
+    target_rate: int = DEFAULT_PLAYBACK_SAMPLE_RATE,
+    lead_in_ms: int = DEFAULT_LEAD_IN_MS,
+) -> bytes:
+    """Normalize 16-bit PCM WAV to target_rate Hz stereo with a lead-in silence pad."""
+    if not isinstance(wav_bytes, (bytes, bytearray)) or target_rate <= 0:
+        _LOG.warning("normalize_wav_for_playback received invalid input or target_rate=%r", target_rate)
+        return bytes(wav_bytes) if isinstance(wav_bytes, bytearray) else wav_bytes
+
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            nchannels = wf.getnchannels()
+            sampwidth = wf.getsampwidth()
+            framerate = wf.getframerate()
+            comptype = wf.getcomptype()
+            frames = wf.readframes(wf.getnframes())
+    except (wave.Error, EOFError, ValueError) as exc:
+        _LOG.warning("Invalid WAV input for normalization: %s", exc)
+        return wav_bytes
+
+    if sampwidth != SAMPLE_WIDTH_BYTES or comptype != "NONE" or nchannels < 1 or framerate <= 0:
+        _LOG.warning(
+            "Unsupported WAV format (ch=%s, width=%s, rate=%s, comp=%s); returning untouched",
+            nchannels,
+            sampwidth,
+            framerate,
+            comptype,
+        )
+        return wav_bytes
+
+    usable = len(frames) - (len(frames) % (SAMPLE_WIDTH_BYTES * nchannels))
+    samples = array.array("h")
+    if usable > 0:
+        samples.frombytes(frames[:usable])
+        if sys.byteorder != "little":
+            samples.byteswap()
+
+    if nchannels == 1:
+        mono_resampled = _resample_mono_linear(samples, framerate, target_rate)
+        stereo = array.array("h")
+        stereo_extend = stereo.extend
+        for s in mono_resampled:
+            stereo_extend((s, s))
+    else:
+        left_in = samples[0::nchannels]
+        right_in = samples[1::nchannels]
+        left_out = _resample_mono_linear(left_in, framerate, target_rate)
+        right_out = _resample_mono_linear(right_in, framerate, target_rate)
+        pair_count = min(len(left_out), len(right_out))
+        stereo = array.array("h")
+        stereo_extend = stereo.extend
+        for i in range(pair_count):
+            stereo_extend((left_out[i], right_out[i]))
+
+    clamped_pad_ms = max(0, min(int(lead_in_ms), 5000))
+    lead_in_frames = (target_rate * clamped_pad_ms) // 1000
+    padded = array.array("h", [0] * (lead_in_frames * 2))
+    padded.extend(stereo)
+    if sys.byteorder != "little":
+        padded.byteswap()
+
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as out_wf:
+        out_wf.setnchannels(2)
+        out_wf.setsampwidth(SAMPLE_WIDTH_BYTES)
+        out_wf.setframerate(target_rate)
+        out_wf.writeframes(padded.tobytes())
+    return buf.getvalue()
 
 
 def scale_wav_volume(wav_bytes: bytes, volume: float) -> bytes:
@@ -138,7 +320,24 @@ def scale_wav_volume(wav_bytes: bytes, volume: float) -> bytes:
 
 
 def detect_playback_backend() -> str:
-    """Return available audio output backend across Linux (PipeWire/ALSA) and Windows."""
+    """Return available audio output backend across Linux (PulseAudio/PipeWire/ALSA) and Windows."""
+    if os.name == "posix":
+        if shutil.which("paplay"):
+            return "pulseaudio"
+        if shutil.which("pw-play"):
+            return "pipewire"
+        sd = _load_sounddevice()
+        if sd is not None:
+            try:
+                devices = sd.query_devices()
+                if any(int(d.get("max_output_channels", 0)) > 0 for d in devices):
+                    return "sounddevice"
+            except (OSError, RuntimeError, ValueError) as exc:
+                _LOG.debug("sounddevice output detection failed: %s", exc)
+        if shutil.which("aplay"):
+            return "alsa"
+        return "unavailable"
+
     sd = _load_sounddevice()
     if sd is not None:
         try:
@@ -147,10 +346,6 @@ def detect_playback_backend() -> str:
                 return "sounddevice"
         except (OSError, RuntimeError, ValueError) as exc:
             _LOG.debug("sounddevice output detection failed: %s", exc)
-    if shutil.which("pw-play"):
-        return "pipewire"
-    if shutil.which("aplay"):
-        return "alsa"
     if os.name == "nt":
         return "winsound"
     return "unavailable"
@@ -438,12 +633,17 @@ class AudioPlayer:
         *,
         volume: float = 1.0,
         device: str | None = None,
+        target_rate: int = DEFAULT_PLAYBACK_SAMPLE_RATE,
+        lead_in_ms: int = DEFAULT_LEAD_IN_MS,
     ) -> dict[str, Any]:
         """Play WAV bytes using available backend and allow instant cancellation."""
         backend = detect_playback_backend()
         if backend == "unavailable":
             return {"played": False, "backend": "unavailable", "error": "No audio output backend"}
-        prepared_wav = scale_wav_volume(wav_bytes, volume)
+        normalized_wav = normalize_wav_for_playback(
+            wav_bytes, target_rate=target_rate, lead_in_ms=lead_in_ms
+        )
+        prepared_wav = scale_wav_volume(normalized_wav, volume)
 
         async with self._lock:
             await self._stop_locked()
@@ -482,6 +682,9 @@ class AudioPlayer:
 
                 await asyncio.to_thread(_play)
                 return {"played": True, "backend": "sounddevice", "error": None}
+            except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                _LOG.debug("sounddevice playback failed: %s", exc)
+                return {"played": False, "backend": "sounddevice", "error": str(exc)}
             finally:
                 async with self._lock:
                     if self._play_id == my_id:
@@ -500,14 +703,25 @@ class AudioPlayer:
                     if self._play_id == my_id:
                         self._playing = False
 
-        bin_name = "pw-play" if backend == "pipewire" else "aplay"
+        if backend == "pulseaudio":
+            bin_name = "paplay"
+        elif backend == "pipewire":
+            bin_name = "pw-play"
+        else:
+            bin_name = "aplay"
         exe = shutil.which(bin_name)
         if not exe:
             async with self._lock:
                 if self._play_id == my_id:
                     self._playing = False
             return {"played": False, "backend": "unavailable", "error": f"{bin_name} missing"}
-        argv = [exe, "-"] if backend == "pipewire" else [exe, "-q", "-"]
+        safe_dev = _sanitize_device_target(device)
+        if backend == "pulseaudio":
+            argv = [exe, f"--device={safe_dev}"] if safe_dev else [exe]
+        elif backend == "pipewire":
+            argv = [exe, "--target", safe_dev, "-"] if safe_dev else [exe, "-"]
+        else:
+            argv = [exe, "-q", "-D", safe_dev, "-"] if safe_dev else [exe, "-q", "-"]
         async with self._lock:
             if self._play_id != my_id:
                 return {"played": False, "backend": backend, "error": "Playback cancelled"}
@@ -519,8 +733,17 @@ class AudioPlayer:
             )
             self._proc = proc
         try:
-            await asyncio.wait_for(proc.communicate(input=prepared_wav), timeout=60.0)
-            err_msg = None if proc.returncode == 0 else f"{bin_name} exited {proc.returncode}"
+            _, stderr_bytes = await asyncio.wait_for(
+                proc.communicate(input=prepared_wav), timeout=60.0
+            )
+            err_msg: str | None = None
+            if proc.returncode != 0:
+                stderr_text = (stderr_bytes or b"").decode("utf-8", errors="ignore").strip()
+                err_msg = (
+                    f"{bin_name} exited {proc.returncode}: {stderr_text[:200]}"
+                    if stderr_text
+                    else f"{bin_name} exited {proc.returncode}"
+                )
             return {
                 "played": proc.returncode == 0,
                 "backend": backend,

@@ -65,7 +65,7 @@ export const MessageItem: React.FC<{ msg: ChatMessage }> = React.memo(({ msg }) 
               <button
                 type="button"
                 className="btn btn-sm"
-                onClick={() => void chatStore.previewSpeech(msg.content)}
+                onClick={() => void chatStore.previewSpeech(msg.content.trim().slice(0, 1000))}
               >
                 <Volume2 size={12} aria-hidden="true" />
                 <span>Preview Speech</span>
